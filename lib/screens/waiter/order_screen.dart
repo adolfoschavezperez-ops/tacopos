@@ -518,6 +518,10 @@ class _OrderScreenState extends State<OrderScreen> {
   }
 
   Future<void> _showKitchenPendingDialog() async {
+    if ((_latestOrder?.pendingCaptureCount ?? 0) > 0) {
+      await _showPendingCaptureDialog();
+      return;
+    }
     final pendingItems = _loadedItems
         .where(
           (item) =>
@@ -559,6 +563,142 @@ class _OrderScreenState extends State<OrderScreen> {
             child: const Text('Entendido'),
           ),
         ],
+      ),
+    );
+  }
+
+  Future<void> _showPendingCaptureDialog() async {
+    var sessions = <Map<String, dynamic>>[];
+    var currentOrder = _latestOrder;
+    Future<void> refresh(StateSetter setDialogState) async {
+      try {
+        currentOrder = await _repository.getOrderOnce(
+          _boundOrderId,
+          source: Source.server,
+        );
+        sessions = await _repository.getPendingOrderCaptureSessionsOnce(
+          orderId: _boundOrderId,
+          restaurantId: _boundRestaurantId,
+          branchId: _boundBranchId,
+        );
+        if (mounted) setState(() => _latestOrder = currentOrder);
+      } catch (error) {
+        if (mounted) _showMessage('No se pudo verificar la captura: $error');
+      }
+      setDialogState(() {});
+    }
+
+    Future<void> resolveFirstPendingSession(StateSetter setDialogState) async {
+      final session = sessions.firstWhere(
+        (entry) => entry['state'] == 'pending',
+        orElse: () => const <String, dynamic>{},
+      );
+      final sessionId = session['captureSessionId'];
+      if (sessionId is! String || sessionId.isEmpty) return;
+      final reasonController = TextEditingController();
+      final reason = await showDialog<String>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('Resolver captura irrecuperable'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'Esta acción libera el bloqueo y queda auditada. Puede haber productos entregados que no se registraron.',
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: reasonController,
+                minLines: 2,
+                maxLines: 4,
+                decoration: const InputDecoration(
+                  labelText: 'Motivo detallado',
+                ),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('Cancelar'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, reasonController.text),
+              child: const Text('Resolver y auditar'),
+            ),
+          ],
+        ),
+      );
+      reasonController.dispose();
+      if (reason == null || !mounted) return;
+      try {
+        await _repository.resolveStaleLocalOrderCapture(
+          orderId: _boundOrderId,
+          restaurantId: _boundRestaurantId,
+          branchId: _boundBranchId,
+          captureSessionId: sessionId,
+          reason: reason.trim(),
+        );
+        await refresh(setDialogState);
+      } catch (error) {
+        if (mounted) _showMessage('No se pudo resolver la captura: $error');
+      }
+    }
+
+    await refresh((_) {});
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, setDialogState) {
+          final activeSessions = sessions
+              .where((session) {
+                return session['state'] == 'pending';
+              })
+              .toList(growable: false);
+          final description = activeSessions.isEmpty
+              ? 'La orden reporta ${currentOrder?.pendingCaptureCount ?? 0} captura(s) pendientes. No se pudo identificar otra sesión; conserva el bloqueo y vuelve a verificar.'
+              : activeSessions
+                    .map((session) {
+                      final employee =
+                          '${session['employeeName'] ?? 'Empleado'}';
+                      final device = '${session['deviceName'] ?? 'Tablet'}';
+                      final rawStartedAt = session['startedAt'];
+                      final startedAt = rawStartedAt is Timestamp
+                          ? rawStartedAt.toDate()
+                          : rawStartedAt is DateTime
+                          ? rawStartedAt
+                          : null;
+                      final elapsed = startedAt == null
+                          ? 'tiempo desconocido'
+                          : '${DateTime.now().difference(startedAt).inMinutes} min';
+                      return '$employee · $device · $elapsed';
+                    })
+                    .join('\n');
+          return AlertDialog(
+            title: const Text('Hay capturas pendientes de enviar'),
+            content: Text(
+              'No se puede cobrar esta orden. Existen productos guardados en otro dispositivo y aún no confirmados en el servidor.\n\n$description',
+            ),
+            actions: [
+              if (AppSession.instance.employee?.canViewAdmin == true &&
+                  activeSessions.isNotEmpty)
+                TextButton(
+                  onPressed: () => resolveFirstPendingSession(setDialogState),
+                  child: const Text('Resolver como administrador'),
+                ),
+              TextButton(
+                onPressed: () => refresh(setDialogState),
+                child: const Text('Volver a verificar'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(dialogContext),
+                child: const Text('Entendido'),
+              ),
+            ],
+          );
+        },
       ),
     );
   }
@@ -1000,10 +1140,17 @@ class _OrderScreenState extends State<OrderScreen> {
       await _enqueueLocalMutation(
         _LocalCaptureMutation(
           operationId: mutationId,
-          apply: () => _repository.captureProductLocally(
-            line: line,
-            operationId: mutationId,
-          ),
+          apply: () async {
+            await _repository.ensureLocalOrderCaptureSession(
+              orderId: line.orderId,
+              restaurantId: line.restaurantId,
+              branchId: line.branchId,
+            );
+            return _repository.captureProductLocally(
+              line: line,
+              operationId: mutationId,
+            );
+          },
         ),
       );
     } catch (error) {
@@ -1372,36 +1519,86 @@ class _OrderScreenState extends State<OrderScreen> {
           onCancelItem: _cancelOrRequestItem,
           canEditOrder: canTakeOrders,
         );
+        Widget withPendingCaptureBanner(Widget content) {
+          if ((orderSnapshot.data?.pendingCaptureCount ?? 0) <= 0) {
+            return content;
+          }
+          return Column(
+            children: [
+              Material(
+                color: BrandColors.accentYellow,
+                child: InkWell(
+                  onTap: _showPendingCaptureDialog,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 9,
+                    ),
+                    child: Row(
+                      children: [
+                        const Icon(
+                          Icons.sync_problem,
+                          color: BrandColors.backgroundPrimary,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            'Hay ${orderSnapshot.data!.pendingCaptureCount} captura(s) pendientes. Verifica o envía antes de cobrar.',
+                            style: const TextStyle(
+                              color: BrandColors.backgroundPrimary,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
+                        const Text(
+                          'Verificar',
+                          style: TextStyle(
+                            color: BrandColors.backgroundPrimary,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+              Expanded(child: content),
+            ],
+          );
+        }
+
         final menu = _productMenu;
 
         if (twoPane) {
           final orderWidthFactor = constraints.maxWidth >= 960 ? 0.46 : 0.43;
-          return Padding(
-            padding: EdgeInsets.all(compact ? 8 : 18),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                RepaintBoundary(
-                  child: SizedBox(
-                    width: constraints.maxWidth * orderWidthFactor,
-                    child: GlassPanel(
-                      padding: EdgeInsets.zero,
-                      blur: 8,
-                      child: summary,
+          return withPendingCaptureBanner(
+            Padding(
+              padding: EdgeInsets.all(compact ? 8 : 18),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  RepaintBoundary(
+                    child: SizedBox(
+                      width: constraints.maxWidth * orderWidthFactor,
+                      child: GlassPanel(
+                        padding: EdgeInsets.zero,
+                        blur: 8,
+                        child: summary,
+                      ),
                     ),
                   ),
-                ),
-                SizedBox(width: compact ? 8 : 16),
-                Expanded(
-                  child: RepaintBoundary(
-                    child: GlassPanel(
-                      padding: EdgeInsets.zero,
-                      blur: 8,
-                      child: menu,
+                  SizedBox(width: compact ? 8 : 16),
+                  Expanded(
+                    child: RepaintBoundary(
+                      child: GlassPanel(
+                        padding: EdgeInsets.zero,
+                        blur: 8,
+                        child: menu,
+                      ),
                     ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           );
         }
@@ -1411,54 +1608,58 @@ class _OrderScreenState extends State<OrderScreen> {
             230.0,
             320.0,
           );
-          return Padding(
-            padding: const EdgeInsets.all(8),
+          return withPendingCaptureBanner(
+            Padding(
+              padding: const EdgeInsets.all(8),
+              child: Column(
+                children: [
+                  SizedBox(
+                    height: orderPanelHeight,
+                    child: GlassPanel(
+                      padding: EdgeInsets.zero,
+                      borderRadius: 14,
+                      blur: 8,
+                      child: summary,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Expanded(
+                    child: GlassPanel(
+                      padding: EdgeInsets.zero,
+                      borderRadius: 14,
+                      blur: 8,
+                      child: menu,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          );
+        }
+
+        return withPendingCaptureBanner(
+          Padding(
+            padding: const EdgeInsets.all(14),
             child: Column(
               children: [
                 SizedBox(
-                  height: orderPanelHeight,
+                  height: (constraints.maxHeight * 0.38).clamp(300.0, 420.0),
                   child: GlassPanel(
                     padding: EdgeInsets.zero,
-                    borderRadius: 14,
                     blur: 8,
                     child: summary,
                   ),
                 ),
-                const SizedBox(height: 8),
+                const SizedBox(height: 14),
                 Expanded(
                   child: GlassPanel(
                     padding: EdgeInsets.zero,
-                    borderRadius: 14,
                     blur: 8,
                     child: menu,
                   ),
                 ),
               ],
             ),
-          );
-        }
-
-        return Padding(
-          padding: const EdgeInsets.all(14),
-          child: Column(
-            children: [
-              SizedBox(
-                height: (constraints.maxHeight * 0.38).clamp(300.0, 420.0),
-                child: GlassPanel(
-                  padding: EdgeInsets.zero,
-                  blur: 8,
-                  child: summary,
-                ),
-              ),
-              const SizedBox(height: 14),
-              Expanded(
-                child: GlassPanel(
-                  padding: EdgeInsets.zero,
-                  blur: 8,
-                  child: menu,
-                ),
-              ),
-            ],
           ),
         );
       },
@@ -2397,6 +2598,7 @@ class _TopOrderActions extends StatelessWidget {
     final hasKitchenPending = items.any(isKitchenPendingItem);
     final hasKitchenWorkBeforeCheckout =
         hasKitchenPending || pendingKitchenCount > 0;
+    final hasPendingCaptures = (currentOrder?.pendingCaptureCount ?? 0) > 0;
     final canCloseEmpty =
         currentOrder != null &&
         currentOrder.status == 'open' &&
@@ -2411,7 +2613,9 @@ class _TopOrderActions extends StatelessWidget {
             hasPendingLocalSubmission) &&
         !busy &&
         itemsLoaded;
-    final chargeLabel = hasKitchenWorkBeforeCheckout
+    final chargeLabel = hasPendingCaptures
+        ? 'Hay ${currentOrder!.pendingCaptureCount} captura(s) pendientes desde otro dispositivo'
+        : hasKitchenWorkBeforeCheckout
         ? pendingKitchenCount > 0
               ? 'Hay productos pendientes de enviar a cocina'
               : 'Hay productos pendientes en cocina'
@@ -2482,7 +2686,7 @@ class _TopOrderActions extends StatelessWidget {
               child: _CompactHeaderAction(
                 onPressed: !canAttemptCharge
                     ? null
-                    : hasKitchenWorkBeforeCheckout
+                    : hasKitchenWorkBeforeCheckout || hasPendingCaptures
                     ? onBlockedPayment
                     : onOpenPayment,
                 icon: const Icon(Icons.point_of_sale_outlined),
@@ -2542,7 +2746,7 @@ class _TopOrderActions extends StatelessWidget {
             child: FilledButton.icon(
               onPressed: !canAttemptCharge
                   ? null
-                  : hasKitchenWorkBeforeCheckout
+                  : hasKitchenWorkBeforeCheckout || hasPendingCaptures
                   ? onBlockedPayment
                   : onOpenPayment,
               icon: const Icon(Icons.point_of_sale_outlined),

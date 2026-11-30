@@ -237,7 +237,10 @@ describe('cancelOrder: alcance confirmado bajo reglas reales', () => {
     await runTransaction(cashier, async (tx) => {
       const o = doc(cashier, path('orders/o1')); const order = (await tx.get(o)).data();
       tx.set(doc(cashier, path('orders/o1/payments/p2')), { ...branchFields, orderId: 'o1', status: 'active', baseAmount: 50, cashSessionId: 'cs1' });
-      tx.update(o, { paidTotal: order.paidTotal + 50, paymentStatus: 'partial', captureRevision: increment(1) });
+      tx.update(o, {
+        paidTotal: order.paidTotal + 50, paymentStatus: 'partial',
+        captureRevision: increment(1), captureCoordinatorRevision: increment(1),
+      });
     });
     await assert.rejects(fencedCancel(db(), scope), /SCOPE_CHANGED/);
     assert.equal((await read('orders/o1')).status, 'open');

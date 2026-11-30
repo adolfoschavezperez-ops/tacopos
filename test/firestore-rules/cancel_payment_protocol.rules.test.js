@@ -97,7 +97,8 @@ async function cancelPayment(d, paymentId, hooks = {}) {
         for (const i of items) if (i.paymentId === paymentId) tx.update(i.ref, { paymentStatus: 'pending', paymentId: deleteField(), paidAt: deleteField(), updatedAt: now });
         tx.update(orderRef, {
           total, grossSubtotal: total, netTotal: total, paidTotal: paid, pendingTotal: Math.max(total - paid, 0),
-          paymentStatus: paid > 0 ? 'partial' : 'pending', paidAt: deleteField(), captureRevision: increment(1), updatedAt: now,
+          paymentStatus: paid > 0 ? 'partial' : 'pending', paidAt: deleteField(), captureRevision: increment(1),
+          captureCoordinatorRevision: increment(1), updatedAt: now,
         });
         if (!activity.exists()) {
           tx.set(activityRef, { type: 'payment_cancelled', restaurantId: R, branchId: B, orderId: 'o1', paymentId, createdAt: now });
@@ -124,7 +125,7 @@ function partialPayment28(d, id, amount) {
   return runTransaction(d, async (tx) => {
     const o = doc(d, path('orders/o1')); const order = (await tx.get(o)).data();
     tx.set(doc(d, path(`orders/o1/payments/${id}`)), { restaurantId: R, branchId: B, orderId: 'o1', status: 'active', type: 'partial', method: 'cash', baseAmount: amount, cashSessionId: 'cs1' });
-    tx.update(o, { paidTotal: order.paidTotal + amount, pendingTotal: order.pendingTotal - amount, captureRevision: increment(1), updatedAt: serverTimestamp() });
+    tx.update(o, { paidTotal: order.paidTotal + amount, pendingTotal: order.pendingTotal - amount, captureRevision: increment(1), captureCoordinatorRevision: increment(1), updatedAt: serverTimestamp() });
   });
 }
 
@@ -193,7 +194,7 @@ describe('cancelPayment: concurrencia bajo reglas reales', () => {
     await assertConsistent(350, 0);
   });
 
-  it('escritor sin revision que toca la orden se detecta por comparacion completa', async () => {
+  it('las reglas rechazan un pago legacy que no avanza la revision compartida', async () => {
     await seedOrder();
     await cancelPayment(db('A'), 'p1', {
       afterDiscovery: async (n) => {
@@ -202,10 +203,10 @@ describe('cancelPayment: concurrencia bajo reglas reales', () => {
         const b = writeBatch(legacy);
         b.set(doc(legacy, path('orders/o1/payments/p27')), { restaurantId: R, branchId: B, orderId: 'o1', status: 'active', baseAmount: 100, cashSessionId: 'cs1' });
         b.update(doc(legacy, path('orders/o1')), { paidTotal: 200, pendingTotal: 100, updatedAt: serverTimestamp() });
-        await b.commit();
+        await assertFails(b.commit());
       },
     });
-    await assertConsistent(300, 100);
+    await assertConsistent(300, 0);
   });
 
   it('riesgo residual: articulo legacy sin tocar la orden no se descubre en esa ventana', async () => {

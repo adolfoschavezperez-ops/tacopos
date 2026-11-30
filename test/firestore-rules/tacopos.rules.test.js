@@ -284,18 +284,18 @@ describe('TacoPOS Firestore production guard rails', () => {
         paymentStatus: 'pending',
       }),
     );
-    await assertSucceeds(
-      setDoc(
-        doc(db, `restaurants/${RESTAURANT_ID}/orders/order-1/payments/payment-1`),
-        {
+    const orderRef = doc(db, `restaurants/${RESTAURANT_ID}/orders/order-1`);
+    await assertSucceeds(runTransaction(db, async (tx) => {
+      await tx.get(orderRef);
+      tx.set(doc(db, `restaurants/${RESTAURANT_ID}/orders/order-1/payments/payment-1`), {
           restaurantId: RESTAURANT_ID,
           branchId: BRANCH_ID,
           orderId: 'order-1',
           method: 'cash',
           status: 'active',
-        },
-      ),
-    );
+      });
+      tx.update(orderRef, { captureCoordinatorRevision: increment(1) });
+    }));
   });
 
   it('cliente antiguo no puede mutar articulos ni reabrir una orden terminal', async () => {
@@ -389,12 +389,17 @@ describe('TacoPOS Firestore production guard rails', () => {
       grossSubtotal: 450, netTotal: 450, paidTotal: 0, pendingTotal: 450,
     });
     const db = authedDb('cashier-partial');
-    await assertSucceeds(setDoc(doc(db, `${orderPath}/payments/p1`), {
-      restaurantId: RESTAURANT_ID, branchId: BRANCH_ID, orderId: 'partial-order',
-      method: 'cash', status: 'active', type: 'partial', baseAmount: 100,
-    }));
-    await assertSucceeds(updateDoc(doc(db, orderPath), {
-      paymentStatus: 'partial', paidTotal: 100, pendingTotal: 350,
+    const orderRef = doc(db, orderPath);
+    await assertSucceeds(runTransaction(db, async (tx) => {
+      await tx.get(orderRef);
+      tx.set(doc(db, `${orderPath}/payments/p1`), {
+        restaurantId: RESTAURANT_ID, branchId: BRANCH_ID, orderId: 'partial-order',
+        method: 'cash', status: 'active', type: 'partial', baseAmount: 100,
+      });
+      tx.update(orderRef, {
+        paymentStatus: 'partial', paidTotal: 100, pendingTotal: 350,
+        captureCoordinatorRevision: increment(1),
+      });
     }));
   });
 
@@ -430,6 +435,7 @@ describe('TacoPOS Firestore production guard rails', () => {
       tx.update(orderRef, {
         status: 'ready', paymentStatus: 'pending',
         paidTotal: 0, pendingTotal: 100, paidAt: null,
+        captureCoordinatorRevision: increment(1),
       });
       tx.set(doc(db, `restaurants/${RESTAURANT_ID}/activityLog/admin-cancel-audit`), {
         restaurantId: RESTAURANT_ID, branchId: BRANCH_ID,
@@ -468,6 +474,7 @@ describe('TacoPOS Firestore production guard rails', () => {
           pendingTotal: order.data().total - currentPaid - amount,
           paymentStatus: 'partial',
           captureRevision: increment(1),
+          captureCoordinatorRevision: increment(1),
         });
       });
     };
@@ -955,6 +962,7 @@ describe('TacoPOS Firestore production guard rails', () => {
           saleFolioRestaurantId: RESTAURANT_ID,
           saleFolioAssignedAt: new Date('2026-07-31T11:00:00.000Z'),
           saleFolioVersion: 1,
+          captureCoordinatorRevision: increment(1),
           updatedAt: new Date('2026-07-31T11:00:00.000Z'),
         });
         transaction.set(auditRef, auditEventData());
@@ -972,10 +980,11 @@ describe('TacoPOS Firestore production guard rails', () => {
       total: 120,
     });
 
-    await assertSucceeds(
-      setDoc(
-        doc(db, `restaurants/${RESTAURANT_ID}/orders/order-fields/payments/payment-1`),
-        {
+    const orderRef = doc(db, `restaurants/${RESTAURANT_ID}/orders/order-fields`);
+    await assertSucceeds(runTransaction(db, async (transaction) => {
+      await transaction.get(orderRef);
+      transaction.set(
+        doc(db, `restaurants/${RESTAURANT_ID}/orders/order-fields/payments/payment-1`), {
           restaurantId: RESTAURANT_ID,
           branchId: BRANCH_ID,
           orderId: 'order-fields',
@@ -985,10 +994,8 @@ describe('TacoPOS Firestore production guard rails', () => {
           saleFolioDisplay: '0001',
           saleFolioFull: 'AVI-2026-07-31-0001',
         },
-      ),
-    );
-    await assertSucceeds(
-      updateDoc(doc(db, `restaurants/${RESTAURANT_ID}/orders/order-fields`), {
+      );
+      transaction.update(orderRef, {
         status: 'paid',
         paymentStatus: 'paid',
         paidTotal: 120,
@@ -1001,9 +1008,10 @@ describe('TacoPOS Firestore production guard rails', () => {
         saleFolioRestaurantId: RESTAURANT_ID,
         saleFolioAssignedAt: new Date('2026-07-31T11:00:00.000Z'),
         saleFolioVersion: 1,
+        captureCoordinatorRevision: increment(1),
         updatedAt: new Date('2026-07-31T11:00:00.000Z'),
-      }),
-    );
+      });
+    }));
   });
 
   it('permite cerrar cashSession con campos de cierre y registrar activityLog', async () => {
@@ -1493,13 +1501,16 @@ describe('TacoPOS Firestore production guard rails', () => {
         status: 'open',
       }),
     );
-    await assertSucceeds(
-      setDoc(doc(db, `restaurants/${RESTAURANT_ID}/orders/order-rules/payments/payment-1`), {
+    const orderRef = doc(db, `restaurants/${RESTAURANT_ID}/orders/order-rules`);
+    await assertSucceeds(runTransaction(db, async (transaction) => {
+      await transaction.get(orderRef);
+      transaction.set(doc(db, `restaurants/${RESTAURANT_ID}/orders/order-rules/payments/payment-1`), {
         restaurantId: RESTAURANT_ID,
         branchId: BRANCH_ID,
         status: 'active',
-      }),
-    );
+      });
+      transaction.update(orderRef, { captureCoordinatorRevision: increment(1) });
+    }));
     await assertSucceeds(
       setDoc(doc(db, `restaurants/${RESTAURANT_ID}/cashSessions/cash-rules`), {
         restaurantId: RESTAURANT_ID,

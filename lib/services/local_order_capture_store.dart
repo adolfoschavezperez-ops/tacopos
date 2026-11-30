@@ -25,8 +25,132 @@ class LocalOrderCaptureStore {
   static final _operationStore = StoreRef<String, Map<String, dynamic>>(
     'orderCaptureTapOperations',
   );
+  static final _captureSessionStore = StoreRef<String, Map<String, dynamic>>(
+    'orderCaptureSessions',
+  );
 
   final Database _database;
+
+  Future<String> getOrCreateCaptureSessionId({
+    required String restaurantId,
+    required String branchId,
+    required String orderId,
+    required String deviceUid,
+    required String employeeId,
+  }) => _database.transaction((transaction) async {
+    final key = _captureSessionKey(
+      restaurantId: restaurantId,
+      branchId: branchId,
+      orderId: orderId,
+      deviceUid: deviceUid,
+    );
+    final record = _captureSessionStore.record(key);
+    final existing = await record.get(transaction);
+    if (existing != null) {
+      if (existing['employeeId'] != employeeId ||
+          existing['restaurantId'] != restaurantId ||
+          existing['branchId'] != branchId ||
+          existing['orderId'] != orderId ||
+          existing['deviceUid'] != deviceUid) {
+        throw StateError(
+          'Hay una captura pendiente de otra sesion en este dispositivo.',
+        );
+      }
+      return existing['captureSessionId'] as String;
+    }
+    final captureSessionId = const Uuid().v4();
+    await record.put(transaction, {
+      'captureSessionId': captureSessionId,
+      'restaurantId': restaurantId,
+      'branchId': branchId,
+      'orderId': orderId,
+      'deviceUid': deviceUid,
+      'employeeId': employeeId,
+      'state': 'starting',
+      'createdAtMicros': DateTime.now().microsecondsSinceEpoch,
+    });
+    return captureSessionId;
+  });
+
+  Future<void> markCaptureSessionConfirmed({
+    required String restaurantId,
+    required String branchId,
+    required String orderId,
+    required String deviceUid,
+    required String captureSessionId,
+  }) => _database.transaction((transaction) async {
+    final record = _captureSessionStore.record(
+      _captureSessionKey(
+        restaurantId: restaurantId,
+        branchId: branchId,
+        orderId: orderId,
+        deviceUid: deviceUid,
+      ),
+    );
+    final existing = await record.get(transaction);
+    if (existing == null || existing['captureSessionId'] != captureSessionId) {
+      throw StateError('La captura local cambio durante su confirmacion.');
+    }
+    await record.put(transaction, {...existing, 'state': 'confirmed'});
+  });
+
+  Future<bool> isCaptureSessionConfirmed({
+    required String restaurantId,
+    required String branchId,
+    required String orderId,
+    required String deviceUid,
+  }) async {
+    final record = _captureSessionStore.record(
+      _captureSessionKey(
+        restaurantId: restaurantId,
+        branchId: branchId,
+        orderId: orderId,
+        deviceUid: deviceUid,
+      ),
+    );
+    final existing = await record.get(_database);
+    return existing?['state'] == 'confirmed';
+  }
+
+  Future<void> clearCaptureSession({
+    required String restaurantId,
+    required String branchId,
+    required String orderId,
+    required String deviceUid,
+    required String captureSessionId,
+  }) => _database.transaction((transaction) async {
+    final record = _captureSessionStore.record(
+      _captureSessionKey(
+        restaurantId: restaurantId,
+        branchId: branchId,
+        orderId: orderId,
+        deviceUid: deviceUid,
+      ),
+    );
+    final existing = await record.get(transaction);
+    if (existing?['captureSessionId'] == captureSessionId) {
+      await record.delete(transaction);
+    }
+  });
+
+  Future<Map<String, dynamic>?> getCaptureSessionMetadata({
+    required String restaurantId,
+    required String branchId,
+    required String orderId,
+    required String deviceUid,
+  }) async {
+    final value = await _captureSessionStore
+        .record(
+          _captureSessionKey(
+            restaurantId: restaurantId,
+            branchId: branchId,
+            orderId: orderId,
+            deviceUid: deviceUid,
+          ),
+        )
+        .get(_database);
+    return value == null ? null : Map<String, dynamic>.from(value);
+  }
 
   Future<List<LocalOrderCaptureLine>> loadLines({
     required String restaurantId,
@@ -71,6 +195,10 @@ class LocalOrderCaptureStore {
         sortOrders: [SortOrder('createdAtMicros')],
       ),
     );
+    final sessionRows = await _captureSessionStore.find(
+      _database,
+      finder: Finder(filter: scope),
+    );
     final linesByOrder = <String, List<LocalOrderCaptureLine>>{};
     for (final row in lineRows) {
       final line = LocalOrderCaptureLine.fromMap(row.value);
@@ -87,7 +215,21 @@ class LocalOrderCaptureStore {
       }
       submissionsByOrder[submission.orderId] = submission;
     }
-    final orderIds = {...linesByOrder.keys, ...submissionsByOrder.keys};
+    final sessionsByOrder = <String, Map<String, dynamic>>{};
+    for (final row in sessionRows) {
+      if (row.value['state'] != 'starting' &&
+          row.value['state'] != 'confirmed') {
+        continue;
+      }
+      final orderId = row.value['orderId'];
+      if (orderId is! String || orderId.isEmpty) continue;
+      sessionsByOrder[orderId] = Map<String, dynamic>.from(row.value);
+    }
+    final orderIds = {
+      ...linesByOrder.keys,
+      ...submissionsByOrder.keys,
+      ...sessionsByOrder.keys,
+    };
     final entries = orderIds.map((orderId) {
       return LocalOrderCaptureRecoveryEntry(
         restaurantId: restaurantId,
@@ -95,6 +237,7 @@ class LocalOrderCaptureStore {
         orderId: orderId,
         lines: List.unmodifiable(linesByOrder[orderId] ?? const []),
         submission: submissionsByOrder[orderId],
+        captureSessionMetadata: sessionsByOrder[orderId],
       );
     }).toList();
     entries.sort((a, b) => a.capturedAt.compareTo(b.capturedAt));
@@ -348,6 +491,7 @@ class LocalOrderCaptureStore {
     required String branchId,
     required String orderId,
     required bool sendToKitchen,
+    String captureSessionId = '',
   }) => _database.transaction((transaction) async {
     final pending = await _pendingForOrder(
       transaction,
@@ -390,11 +534,41 @@ class LocalOrderCaptureStore {
       lineIds: lines.map((line) => line.id).toList(growable: false),
       sendToKitchen: sendToKitchen,
       createdAtMicros: DateTime.now().microsecondsSinceEpoch,
+      captureSessionId: captureSessionId,
     );
     await _submissionStore
         .record(submission.id)
         .put(transaction, submission.toMap());
     return submission;
+  });
+
+  Future<LocalOrderCaptureSubmission> bindCaptureSessionToSubmission({
+    required LocalOrderCaptureSubmission submission,
+    required String captureSessionId,
+  }) => _database.transaction((transaction) async {
+    final record = _submissionStore.record(submission.id);
+    final current = await record.get(transaction);
+    if (current == null) {
+      throw StateError(
+        'El envio pendiente ya no existe en el almacenamiento local.',
+      );
+    }
+    final stored = LocalOrderCaptureSubmission.fromMap(current);
+    if (stored.payloadHash != submission.payloadHash ||
+        stored.orderId != submission.orderId ||
+        stored.branchId != submission.branchId ||
+        stored.restaurantId != submission.restaurantId) {
+      throw StateError(
+        'El envio local cambio mientras se asociaba la captura.',
+      );
+    }
+    if (stored.captureSessionId.isNotEmpty &&
+        stored.captureSessionId != captureSessionId) {
+      throw StateError('El envio ya pertenece a otra generacion de captura.');
+    }
+    final updated = {...current, 'captureSessionId': captureSessionId};
+    await record.put(transaction, updated);
+    return LocalOrderCaptureSubmission.fromMap(updated);
   });
 
   Future<void> complete(LocalOrderCaptureSubmission submission) =>
@@ -417,6 +591,20 @@ class LocalOrderCaptureStore {
               line['branchId'] == stored.branchId &&
               line['orderId'] == stored.orderId) {
             await _lineStore.record(lineId).delete(transaction);
+          }
+        }
+        if (stored.captureSessionId.isNotEmpty && stored.lines.isNotEmpty) {
+          final sessionRecord = _captureSessionStore.record(
+            _captureSessionKey(
+              restaurantId: stored.restaurantId,
+              branchId: stored.branchId,
+              orderId: stored.orderId,
+              deviceUid: stored.lines.first.deviceUid,
+            ),
+          );
+          final session = await sessionRecord.get(transaction);
+          if (session?['captureSessionId'] == stored.captureSessionId) {
+            await sessionRecord.delete(transaction);
           }
         }
         await _submissionStore.record(stored.id).delete(transaction);
@@ -480,4 +668,11 @@ class LocalOrderCaptureStore {
         .map((row) => LocalOrderCaptureLine.fromMap(row.value))
         .toList(growable: false);
   }
+
+  String _captureSessionKey({
+    required String restaurantId,
+    required String branchId,
+    required String orderId,
+    required String deviceUid,
+  }) => '$restaurantId::$branchId::$orderId::$deviceUid';
 }

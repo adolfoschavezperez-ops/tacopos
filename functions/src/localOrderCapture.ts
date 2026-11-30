@@ -10,6 +10,343 @@ const CANCELLED = new Set(["cancelled", "canceled", "cancelado", "cancelada", "v
 const PAID = new Set(["paid", "pagado", "pagada", "closed", "cerrado", "cerrada"]);
 const BATCHABLE = new Set(["sent", "cooking", "ready"]);
 
+export async function beginLocalOrderCaptureCore(
+  db: admin.firestore.Firestore,
+  raw: Data,
+  context: AuthContext,
+) {
+  if (!context.auth?.uid) throw new HttpsError("unauthenticated", "Inicia sesion nuevamente.");
+  if (!context.app && process.env.FUNCTIONS_EMULATOR !== "true") {
+    throw new HttpsError("failed-precondition", "La app no pudo validar esta captura.");
+  }
+  const uid = context.auth.uid;
+  const restaurantId = safeString(raw.restaurantId);
+  const branchId = safeString(raw.branchId);
+  const orderId = safeString(raw.orderId);
+  const captureSessionId = safeString(raw.captureSessionId);
+  if (![restaurantId, branchId, orderId, captureSessionId].every(isSafeId)) {
+    throw new HttpsError("invalid-argument", "La captura no tiene un identificador valido.");
+  }
+
+  const restaurantRef = db.collection("restaurants").doc(restaurantId);
+  const orderRef = restaurantRef.collection("orders").doc(orderId);
+  const sessionRef = orderRef.collection("captureSessions").doc(captureSessionId);
+  const deviceRef = restaurantRef.collection("devices").doc(uid);
+  return db.runTransaction(async (tx) => {
+    const [deviceDoc, orderDoc, sessionDoc] = await Promise.all([
+      tx.get(deviceRef), tx.get(orderRef), tx.get(sessionRef),
+    ]);
+    if (!deviceDoc.exists) throw new HttpsError("permission-denied", "El dispositivo no esta registrado.");
+    const device = deviceDoc.data() ?? {};
+    if (device.active === false ||
+        (device.restaurantId && device.restaurantId !== restaurantId) ||
+        device.branchId !== branchId) {
+      throw new HttpsError("permission-denied", "El dispositivo no tiene acceso a esta sucursal.");
+    }
+    const employeeId = safeString(device.employeeId);
+    if (!employeeId) throw new HttpsError("permission-denied", "Inicia sesion nuevamente como mesero.");
+    const employeeDoc = await tx.get(restaurantRef.collection("employees").doc(employeeId));
+    if (!employeeDoc.exists) throw new HttpsError("permission-denied", "El usuario ya no esta activo.");
+    const employee = employeeDoc.data() ?? {};
+    if (employee.active === false || !hasBranchOrderPermission(employee, branchId)) {
+      throw new HttpsError("permission-denied", "No tienes permiso para levantar pedidos en esta sucursal.");
+    }
+    if (!orderDoc.exists) throw new HttpsError("not-found", "La orden ya no existe.");
+    const order = orderDoc.data() ?? {};
+    if ((order.restaurantId && order.restaurantId !== restaurantId) ||
+        safeString(order.branchId || "aviacion") !== branchId) {
+      throw new HttpsError("failed-precondition", "La orden pertenece a otra sucursal.");
+    }
+    if (!isActiveOrder(order)) throw new HttpsError("failed-precondition", "La orden esta pagada o cancelada.");
+    if (sessionDoc.exists) {
+      const session = sessionDoc.data() ?? {};
+      assertCaptureScope(session, order, {restaurantId, branchId, orderId});
+      if (session.createdBy !== uid || session.employeeId !== employeeId ||
+          session.branchId !== branchId || session.orderId !== orderId) {
+        throw new HttpsError("permission-denied", "La captura pertenece a otro dispositivo o empleado.");
+      }
+      if (session.state !== "pending") {
+        throw new HttpsError("failed-precondition", "Esta generacion de captura ya fue resuelta.");
+      }
+      if (readPendingCaptureCount(order) < 1) {
+        throw new HttpsError("data-loss", "La captura figura pendiente pero el contador autoritativo esta vacio.");
+      }
+      return {captureSessionId, state: "pending", generation: Number(session.generation ?? 0), alreadyRegistered: true};
+    }
+    const pendingCaptureCount = readPendingCaptureCount(order);
+    const generation = nonNegativeInteger(order.captureRevision) + 1;
+    const now = FieldValue.serverTimestamp();
+    tx.create(sessionRef, {
+      type: "local_order_capture_session",
+      state: "pending",
+      restaurantId,
+      branchId,
+      orderId,
+      captureSessionId,
+      generation,
+      createdBy: uid,
+      deviceId: uid,
+      deviceName: safeString(device.deviceName || device.name || device.label) || "Tablet sin nombre",
+      employeeId,
+      employeeName: safeString(employee.name) || employeeId,
+      hasLocalChanges: false,
+      startedAt: now,
+      createdAt: now,
+      updatedAt: now,
+    });
+    tx.update(orderRef, {
+      pendingCaptureCount: pendingCaptureCount + 1,
+      captureRevision: FieldValue.increment(1),
+      captureCoordinatorRevision: FieldValue.increment(1),
+      updatedAt: now,
+    });
+    return {captureSessionId, state: "pending", generation, alreadyRegistered: false};
+  });
+}
+
+export async function markLocalOrderCaptureChangedCore(
+  db: admin.firestore.Firestore,
+  raw: Data,
+  context: AuthContext,
+) {
+  if (!context.auth?.uid) throw new HttpsError("unauthenticated", "Inicia sesion nuevamente.");
+  if (!context.app && process.env.FUNCTIONS_EMULATOR !== "true") {
+    throw new HttpsError("failed-precondition", "La app no pudo validar esta captura.");
+  }
+  const uid = context.auth.uid;
+  const restaurantId = safeString(raw.restaurantId);
+  const branchId = safeString(raw.branchId);
+  const orderId = safeString(raw.orderId);
+  const captureSessionId = safeString(raw.captureSessionId);
+  if (![restaurantId, branchId, orderId, captureSessionId].every(isSafeId)) {
+    throw new HttpsError("invalid-argument", "La captura no tiene un identificador valido.");
+  }
+  const restaurantRef = db.collection("restaurants").doc(restaurantId);
+  const orderRef = restaurantRef.collection("orders").doc(orderId);
+  const sessionRef = orderRef.collection("captureSessions").doc(captureSessionId);
+  const deviceRef = restaurantRef.collection("devices").doc(uid);
+  return db.runTransaction(async (tx) => {
+    const [deviceDoc, orderDoc, sessionDoc] = await Promise.all([
+      tx.get(deviceRef), tx.get(orderRef), tx.get(sessionRef),
+    ]);
+    if (!deviceDoc.exists || !orderDoc.exists || !sessionDoc.exists) {
+      throw new HttpsError("not-found", "No se encontro la captura pendiente.");
+    }
+    const device = deviceDoc.data() ?? {};
+    const session = sessionDoc.data() ?? {};
+    const order = orderDoc.data() ?? {};
+    assertCaptureScope(session, order, {restaurantId, branchId, orderId});
+    if (device.active === false ||
+        (device.restaurantId && device.restaurantId !== restaurantId) ||
+        device.branchId !== branchId ||
+        session.createdBy !== uid || session.deviceId !== uid ||
+        session.branchId !== branchId || session.orderId !== orderId ||
+        device.employeeId !== session.employeeId) {
+      throw new HttpsError("permission-denied", "Solo el dispositivo que inicio esta captura puede modificarla.");
+    }
+    const employeeDoc = await tx.get(restaurantRef.collection("employees").doc(safeString(device.employeeId)));
+    const employee = employeeDoc.data() ?? {};
+    if (!employeeDoc.exists || employee.active === false ||
+        !hasBranchOrderPermission(employee, branchId)) {
+      throw new HttpsError("permission-denied", "El empleado ya no tiene permiso para levantar pedidos.");
+    }
+    if (!isActiveOrder(order)) throw new HttpsError("failed-precondition", "La orden esta pagada o cancelada.");
+    if (session.state !== "pending" || readPendingCaptureCount(order) < 1) {
+      throw new HttpsError("failed-precondition", "La captura ya no esta pendiente.");
+    }
+    if (session.hasLocalChanges === true) {
+      return {captureSessionId, state: "pending", alreadyMarked: true};
+    }
+    const now = FieldValue.serverTimestamp();
+    tx.update(sessionRef, {
+      hasLocalChanges: true,
+      firstMutationAt: now,
+      updatedAt: now,
+    });
+    tx.update(orderRef, {
+      captureCoordinatorRevision: FieldValue.increment(1),
+      updatedAt: now,
+    });
+    return {captureSessionId, state: "pending", alreadyMarked: false};
+  });
+}
+
+export async function discardLocalOrderCaptureCore(
+  db: admin.firestore.Firestore,
+  raw: Data,
+  context: AuthContext,
+) {
+  if (!context.auth?.uid) throw new HttpsError("unauthenticated", "Inicia sesion nuevamente.");
+  if (!context.app && process.env.FUNCTIONS_EMULATOR !== "true") {
+    throw new HttpsError("failed-precondition", "La app no pudo validar esta captura.");
+  }
+  const uid = context.auth.uid;
+  const restaurantId = safeString(raw.restaurantId);
+  const branchId = safeString(raw.branchId);
+  const orderId = safeString(raw.orderId);
+  const captureSessionId = safeString(raw.captureSessionId);
+  const reason = safeString(raw.reason);
+  if (![restaurantId, branchId, orderId, captureSessionId].every(isSafeId) ||
+      raw.emptyConfirmed !== true || reason.length < 8 || reason.length > 300) {
+    throw new HttpsError("invalid-argument", "Confirma que la captura local esta vacia e indica un motivo.");
+  }
+  const restaurantRef = db.collection("restaurants").doc(restaurantId);
+  const orderRef = restaurantRef.collection("orders").doc(orderId);
+  const sessionRef = orderRef.collection("captureSessions").doc(captureSessionId);
+  const deviceRef = restaurantRef.collection("devices").doc(uid);
+  const auditRef = restaurantRef.collection("activityLog").doc(`capture_session_discard_${captureSessionId}`);
+  return db.runTransaction(async (tx) => {
+    const [deviceDoc, orderDoc, sessionDoc, auditDoc] = await Promise.all([
+      tx.get(deviceRef), tx.get(orderRef), tx.get(sessionRef), tx.get(auditRef),
+    ]);
+    if (!deviceDoc.exists || !orderDoc.exists || !sessionDoc.exists) {
+      throw new HttpsError("not-found", "No se encontro la captura pendiente.");
+    }
+    const device = deviceDoc.data() ?? {};
+    const session = sessionDoc.data() ?? {};
+    const order = orderDoc.data() ?? {};
+    assertCaptureScope(session, order, {restaurantId, branchId, orderId});
+    if (device.active === false ||
+        (device.restaurantId && device.restaurantId !== restaurantId) ||
+        device.branchId !== branchId ||
+        session.createdBy !== uid || session.deviceId !== uid ||
+        session.branchId !== branchId || session.orderId !== orderId ||
+        device.employeeId !== session.employeeId) {
+      throw new HttpsError("permission-denied", "Solo el dispositivo que inicio esta captura puede descartarla.");
+    }
+    const employeeDoc = await tx.get(restaurantRef.collection("employees").doc(safeString(device.employeeId)));
+    const employee = employeeDoc.data() ?? {};
+    if (!employeeDoc.exists || employee.active === false ||
+        !hasBranchOrderPermission(employee, branchId)) {
+      throw new HttpsError("permission-denied", "El empleado ya no tiene permiso para descartar capturas.");
+    }
+    if (session.state === "resolved") return {state: "resolved", alreadyResolved: true};
+    if (session.state !== "pending" || session.submissionId || session.hasLocalChanges === true) {
+      throw new HttpsError("failed-precondition", "La captura ya tiene cambios locales o un envio cuyo resultado debe recuperarse; no se puede descartar.");
+    }
+    if (auditDoc.exists) throw new HttpsError("already-exists", "La captura ya tiene una resolucion auditada.");
+    const pendingCaptureCount = readPendingCaptureCount(order);
+    if (pendingCaptureCount < 1) throw new HttpsError("data-loss", "El contador de capturas pendientes no coincide.");
+    const now = FieldValue.serverTimestamp();
+    tx.update(sessionRef, {
+      state: "resolved",
+      resolution: "owner_discarded_empty_capture",
+      resolutionReason: reason,
+      resolvedAt: now,
+      updatedAt: now,
+    });
+    tx.update(orderRef, {
+      pendingCaptureCount: pendingCaptureCount - 1,
+      captureRevision: FieldValue.increment(1),
+      captureCoordinatorRevision: FieldValue.increment(1),
+      updatedAt: now,
+    });
+    tx.create(auditRef, {
+      eventType: "local_capture_discarded",
+      restaurantId,
+      branchId,
+      orderId,
+      captureSessionId,
+      reason,
+      emptyConfirmed: true,
+      actorUid: uid,
+      actorEmployeeId: safeString(device.employeeId),
+      deviceId: uid,
+      createdAt: now,
+    });
+    return {state: "resolved", resolution: "owner_discarded_empty_capture"};
+  });
+}
+
+export async function resolveStaleLocalOrderCaptureCore(
+  db: admin.firestore.Firestore,
+  raw: Data,
+  context: AuthContext,
+) {
+  if (!context.auth?.uid) throw new HttpsError("unauthenticated", "Inicia sesion nuevamente.");
+  if (!context.app && process.env.FUNCTIONS_EMULATOR !== "true") {
+    throw new HttpsError("failed-precondition", "La app no pudo validar esta resolucion.");
+  }
+  const uid = context.auth.uid;
+  const restaurantId = safeString(raw.restaurantId);
+  const branchId = safeString(raw.branchId);
+  const orderId = safeString(raw.orderId);
+  const captureSessionId = safeString(raw.captureSessionId);
+  const reason = safeString(raw.reason);
+  if (![restaurantId, branchId, orderId, captureSessionId].every(isSafeId) ||
+      reason.length < 12 || reason.length > 500) {
+    throw new HttpsError("invalid-argument", "La resolucion requiere una orden y un motivo detallado.");
+  }
+  const restaurantRef = db.collection("restaurants").doc(restaurantId);
+  const orderRef = restaurantRef.collection("orders").doc(orderId);
+  const sessionRef = orderRef.collection("captureSessions").doc(captureSessionId);
+  const deviceRef = restaurantRef.collection("devices").doc(uid);
+  const auditRef = restaurantRef.collection("activityLog").doc(`capture_session_admin_resolution_${captureSessionId}`);
+  return db.runTransaction(async (tx) => {
+    const [deviceDoc, orderDoc, sessionDoc, auditDoc] = await Promise.all([
+      tx.get(deviceRef), tx.get(orderRef), tx.get(sessionRef), tx.get(auditRef),
+    ]);
+    if (!deviceDoc.exists || !orderDoc.exists || !sessionDoc.exists) {
+      throw new HttpsError("not-found", "No se encontro la captura pendiente.");
+    }
+    const device = deviceDoc.data() ?? {};
+    if (device.active === false ||
+        (device.restaurantId && device.restaurantId !== restaurantId) ||
+        device.branchId !== branchId) {
+      throw new HttpsError("permission-denied", "El dispositivo no tiene acceso a esta sucursal.");
+    }
+    const employeeId = safeString(device.employeeId);
+    if (!employeeId) throw new HttpsError("permission-denied", "El usuario administrativo no esta vinculado al dispositivo.");
+    const employeeDoc = await tx.get(restaurantRef.collection("employees").doc(employeeId));
+    if (!employeeDoc.exists) throw new HttpsError("permission-denied", "El empleado no esta activo.");
+    const employee = employeeDoc.data() ?? {};
+    if (employee.active === false || !isCaptureAdmin(employee)) {
+      throw new HttpsError("permission-denied", "Se requiere autorizacion administrativa para resolver capturas ajenas.");
+    }
+    const session = sessionDoc.data() ?? {};
+    const order = orderDoc.data() ?? {};
+    assertCaptureScope(session, order, {restaurantId, branchId, orderId});
+    if (session.state === "resolved") return {state: "resolved", alreadyResolved: true};
+    if (session.state !== "pending") throw new HttpsError("failed-precondition", "La captura no esta pendiente.");
+    if (auditDoc.exists) throw new HttpsError("already-exists", "La captura ya tiene una resolucion auditada.");
+    const pendingCaptureCount = readPendingCaptureCount(order);
+    if (pendingCaptureCount < 1) throw new HttpsError("data-loss", "El contador de capturas pendientes no coincide.");
+    const now = FieldValue.serverTimestamp();
+    tx.update(sessionRef, {
+      state: "resolved",
+      resolution: "admin_resolved_irrecoverable_capture",
+      resolutionReason: reason,
+      resolvedAt: now,
+      updatedAt: now,
+      resolvedByUid: uid,
+      resolvedByEmployeeId: employeeId,
+      resolvedByEmployeeName: safeString(employee.name),
+    });
+    tx.update(orderRef, {
+      pendingCaptureCount: pendingCaptureCount - 1,
+      captureRevision: FieldValue.increment(1),
+      captureCoordinatorRevision: FieldValue.increment(1),
+      updatedAt: now,
+    });
+    tx.create(auditRef, {
+      eventType: "local_capture_admin_resolved",
+      restaurantId,
+      branchId,
+      orderId,
+      captureSessionId,
+      originalEmployeeId: safeString(session.employeeId),
+      originalDeviceId: safeString(session.deviceId),
+      reason,
+      warning: "Puede haber productos entregados que no fueron registrados en la orden.",
+      actorUid: uid,
+      actorEmployeeId: employeeId,
+      actorEmployeeName: safeString(employee.name),
+      createdAt: now,
+    });
+    return {state: "resolved", resolution: "admin_resolved_irrecoverable_capture"};
+  });
+}
+
 export async function submitLocalOrderCaptureCore(
   db: admin.firestore.Firestore,
   raw: Data,
@@ -27,6 +364,10 @@ export async function submitLocalOrderCaptureCore(
   const payloadHash = safeString(raw.payloadHash);
   const payloadJson = safeString(raw.payloadJson);
   const sendToKitchen = raw.sendToKitchen === true;
+  const captureSessionId = safeString(raw.captureSessionId);
+  if (captureSessionId && !isSafeId(captureSessionId)) {
+    throw new HttpsError("invalid-argument", "La generacion de captura es invalida.");
+  }
   if (![restaurantId, branchId, orderId].every(isSafeId) || !isSafeId(submissionId)) {
     throw new HttpsError("invalid-argument", "La solicitud de envio es invalida.");
   }
@@ -50,6 +391,9 @@ export async function submitLocalOrderCaptureCore(
 
   const restaurant = db.collection("restaurants").doc(restaurantId);
   const orderRef = restaurant.collection("orders").doc(orderId);
+  const captureSessionRef = captureSessionId
+    ? orderRef.collection("captureSessions").doc(captureSessionId)
+    : null;
   const markerRef = restaurant.collection("activityLog").doc(`capture_submission_${submissionId}`);
   const deviceRef = restaurant.collection("devices").doc(uid);
   let transactionAttempts = 0;
@@ -70,7 +414,48 @@ export async function submitLocalOrderCaptureCore(
         throw new HttpsError("failed-precondition", "Este envio fue cancelado de forma autoritativa y no puede confirmarse.");
       }
       if (!markerData.result) throw new HttpsError("data-loss", "El marcador de envio no tiene un resultado confirmado.");
-      return markerData.result;
+      if (captureSessionRef) {
+        const [orderDoc, sessionDoc] = await Promise.all([
+          tx.get(orderRef), tx.get(captureSessionRef),
+        ]);
+        totalReadDocuments += 2;
+        if (!orderDoc.exists || !sessionDoc.exists) {
+          throw new HttpsError("failed-precondition", "No se encontro la captura remota pendiente.");
+        }
+        const order = orderDoc.data() ?? {};
+        const session = sessionDoc.data() ?? {};
+        assertCaptureScope(session, order, {restaurantId, branchId, orderId});
+        if (session.createdBy !== uid || session.orderId !== orderId ||
+            session.branchId !== branchId ||
+            (captureSessionId && session.employeeId !== lines[0]?.employeeId)) {
+          throw new HttpsError("permission-denied", "La captura pertenece a otro dispositivo.");
+        }
+        if (session.state === "pending") {
+          const pendingCaptureCount = readPendingCaptureCount(order);
+          if (pendingCaptureCount < 1) {
+            throw new HttpsError("data-loss", "El contador de capturas pendientes no coincide.");
+          }
+          const now = FieldValue.serverTimestamp();
+          tx.update(captureSessionRef, {
+            state: "resolved",
+            resolution: "submission_already_committed",
+            submissionId,
+            resolvedAt: now,
+            updatedAt: now,
+          });
+          tx.update(orderRef, {
+            pendingCaptureCount: pendingCaptureCount - 1,
+            captureRevision: FieldValue.increment(1),
+            captureCoordinatorRevision: FieldValue.increment(1),
+            updatedAt: now,
+          });
+        } else if (session.state !== "resolved") {
+          throw new HttpsError("failed-precondition", "La captura ya no esta pendiente.");
+        }
+      }
+      return captureSessionId
+        ? {...markerData.result, captureSessionId}
+        : markerData.result;
     }
 
     const [deviceDoc, orderDoc, itemQuery, paymentQuery, cashSessionsQuery] = await Promise.all([
@@ -82,6 +467,10 @@ export async function submitLocalOrderCaptureCore(
     ]);
     totalReadDocuments += 2 + itemQuery.size + paymentQuery.size + cashSessionsQuery.size;
     totalCollectionQueries += 3;
+    const captureSessionDoc = captureSessionRef
+      ? await tx.get(captureSessionRef)
+      : null;
+    if (captureSessionDoc) totalReadDocuments++;
     if (!deviceDoc.exists) throw new HttpsError("permission-denied", "El dispositivo no esta registrado.");
     const device = deviceDoc.data() ?? {};
     if (device.active === false || device.restaurantId && device.restaurantId !== restaurantId || device.branchId !== branchId) {
@@ -108,6 +497,31 @@ export async function submitLocalOrderCaptureCore(
       throw new HttpsError("failed-precondition", "La orden pertenece a otra sucursal.");
     }
     if (!isActiveOrder(order)) throw new HttpsError("failed-precondition", "La orden esta pagada o cancelada. El borrador local se conserva para resolverlo.");
+    let pendingCaptureCount = readPendingCaptureCount(order);
+    if (captureSessionRef) {
+      if (!captureSessionDoc?.exists) {
+        throw new HttpsError("failed-precondition", "La captura no tiene confirmacion del servidor; conserva el borrador.");
+      }
+      const session = captureSessionDoc.data() ?? {};
+      assertCaptureScope(session, order, {restaurantId, branchId, orderId});
+      if (session.state !== "pending" || session.createdBy !== uid ||
+          session.employeeId !== employeeId || session.branchId !== branchId ||
+          session.orderId !== orderId) {
+        throw new HttpsError("permission-denied", "La captura ya fue resuelta o pertenece a otro dispositivo.");
+      }
+      if (session.hasLocalChanges !== true) {
+        throw new HttpsError("failed-precondition", "La captura local debe marcarse antes de enviar sus productos.");
+      }
+      if (pendingCaptureCount < 1) {
+        throw new HttpsError("data-loss", "El contador de capturas pendientes no coincide.");
+      }
+    } else if (pendingCaptureCount > 0) {
+      // A legacy submission cannot prove which remote capture generation it
+      // represents. Preserve it locally for recovery instead of letting it
+      // race an in-progress generation or silently consume another device's
+      // pending slot.
+      throw new HttpsError("failed-precondition", "Hay capturas pendientes registradas por otros dispositivos. Actualiza o recupera la captura antes de enviar este borrador.");
+    }
 
     const existingItemIds = new Set(itemQuery.docs.map((doc) => doc.id));
     if (lineIds.some((id) => existingItemIds.has(id))) {
@@ -177,7 +591,7 @@ export async function submitLocalOrderCaptureCore(
 
     const newLineIds = new Set(lineIds);
     const existingPendingKitchenCount = pendingKitchenItems.filter(({id}) => !newLineIds.has(id)).length;
-    const totalWrites = lines.length + existingPendingKitchenCount + (sentCount > 0 ? 2 : 0) + 1 + tableRefs.length + 1;
+    const totalWrites = lines.length + existingPendingKitchenCount + (sentCount > 0 ? 2 : 0) + 1 + tableRefs.length + 1 + (captureSessionRef ? 1 : 0);
     if (totalWrites > 450) throw new HttpsError("resource-exhausted", "La orden excede el limite seguro de escrituras. El borrador local se conserva; solicita dividir la comanda.");
     const newTotals = computeOrderAggregates(currentItems.map((item) => item.data).concat(newItemData), currentPayments);
     const sequence = sequenceDoc ? Number(sequenceDoc.data()?.lastSequence ?? 0) + 1 : 1;
@@ -246,8 +660,21 @@ export async function submitLocalOrderCaptureCore(
     const orderUpdate: Data = {
       ...newTotals,
       captureRevision: FieldValue.increment(1),
+      // All server-side submissions, including the temporary legacy path,
+      // contend on the same document revision as payments and session starts.
+      captureCoordinatorRevision: FieldValue.increment(1),
       updatedAt: now,
     };
+    if (captureSessionRef) {
+      orderUpdate.pendingCaptureCount = pendingCaptureCount - 1;
+      tx.update(captureSessionRef, {
+        state: "resolved",
+        resolution: "submission_committed",
+        submissionId,
+        resolvedAt: now,
+        updatedAt: now,
+      });
+    }
     if (sentCount > 0) {
       orderUpdate.status = "sent";
       orderUpdate.kitchenStatus = "sent";
@@ -272,6 +699,7 @@ export async function submitLocalOrderCaptureCore(
     }
     const result = {
       submissionId,
+      captureSessionId: captureSessionId || null,
       payloadHash,
       sendToKitchen,
       acceptedLineCount: lines.length,
@@ -294,6 +722,7 @@ export async function submitLocalOrderCaptureCore(
       branchName: safeString(order.branchName),
       orderId,
       submissionId,
+      captureSessionId: captureSessionId || null,
       payloadHash,
       sendToKitchen,
       acceptedLineCount: lines.length,
@@ -655,6 +1084,12 @@ function hasBranchOrderPermission(employee: Data, branchId: string) {
   return employee.canTakeOrders === true;
 }
 
+function isCaptureAdmin(employee: Data) {
+  const role = normalize(employee.role || employee.roleId || employee.employeeRole);
+  return employee.isSuperAdmin === true || employee.canViewAdmin === true ||
+    role === "admin" || role === "administrator" || role === "administrador";
+}
+
 function orderTableIds(order: Data) {
   if (order.orderType !== "dine_in" && order.orderType !== "table") return [];
   if (Array.isArray(order.tableIds) && order.tableIds.length > 0) return [...new Set(order.tableIds.map((id) => safeString(id)).filter(isSafeId))];
@@ -664,6 +1099,32 @@ function orderTableIds(order: Data) {
 function normalize(value: unknown) { return safeString(value).toLowerCase().trim().normalize("NFD").replace(/[\u0300-\u036f]/g, ""); }
 function safeString(value: unknown) { return typeof value === "string" ? value.trim() : ""; }
 function numberValue(value: unknown, fallback = 0) { return typeof value === "number" && Number.isFinite(value) ? value : fallback; }
+function nonNegativeInteger(value: unknown) {
+  if (value == null) return 0;
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+    throw new HttpsError("data-loss", "El contador de capturas pendientes de la orden es invalido.");
+  }
+  return value;
+}
+function readPendingCaptureCount(order: Data) {
+  if (!Object.prototype.hasOwnProperty.call(order, "pendingCaptureCount")) return 0;
+  return nonNegativeInteger(order.pendingCaptureCount);
+}
+
+function assertCaptureScope(
+  session: Data,
+  order: Data,
+  scope: {restaurantId: string; branchId: string; orderId: string},
+) {
+  const orderBranchId = safeString(order.branchId || "aviacion");
+  if (session.restaurantId !== scope.restaurantId ||
+      session.branchId !== scope.branchId ||
+      session.orderId !== scope.orderId ||
+      (order.restaurantId && order.restaurantId !== scope.restaurantId) ||
+      orderBranchId !== scope.branchId) {
+    throw new HttpsError("permission-denied", "La captura no pertenece a la sucursal y orden solicitadas.");
+  }
+}
 function readMoney(value: unknown) {
   if (typeof value === "number") return Number.isFinite(value) ? value : 0;
   if (typeof value === "string") return Number.parseFloat(value.trim().replace(/,/g, "")) || 0;

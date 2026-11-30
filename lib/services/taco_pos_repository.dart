@@ -1352,6 +1352,9 @@ class TacoPosRepository {
       YieldProfitBundleCache();
   static final Map<String, _CashScheduleCacheEntry> _cashScheduleCache = {};
   static final OrderCaptureQueue _orderCaptureQueue = OrderCaptureQueue();
+  // This is deliberately process-local. A restarted process must revalidate a
+  // persisted session with the server before accepting another tap.
+  static final Set<String> _confirmedCaptureSessionsInProcess = {};
 
   final FirebaseFirestore _db;
   final FirebaseAuth _auth;
@@ -8181,6 +8184,7 @@ class TacoPosRepository {
       if (!freshOrderDoc.exists) return null;
       final freshOrder = PosOrder.fromDoc(freshOrderDoc);
       if (!isActiveOrderState(freshOrder) ||
+          freshOrder.pendingCaptureCount > 0 ||
           !_sameInstant(freshOrder.updatedAt, order.updatedAt)) {
         return null;
       }
@@ -11288,6 +11292,90 @@ class TacoPosRepository {
     )).isNotEmpty;
   }
 
+  Future<String> ensureLocalOrderCaptureSession({
+    required String orderId,
+    String? restaurantId,
+    String? branchId,
+  }) async {
+    final employee = AppSession.instance.employee;
+    final uid = _auth.currentUser?.uid.trim() ?? '';
+    final resolvedRestaurantId =
+        restaurantId ?? AppSession.instance.currentRestaurantId;
+    final resolvedBranchId = branchId ?? AppSession.instance.currentBranchId;
+    final cleanOrderId = orderId.trim();
+    if (employee == null ||
+        uid.isEmpty ||
+        cleanOrderId.isEmpty ||
+        resolvedRestaurantId.trim().isEmpty ||
+        resolvedBranchId.trim().isEmpty) {
+      throw StateError('Inicia sesion nuevamente para registrar la captura.');
+    }
+    final store = await _localOrderCaptureStore;
+    final captureSessionId = await store.getOrCreateCaptureSessionId(
+      restaurantId: resolvedRestaurantId,
+      branchId: resolvedBranchId,
+      orderId: cleanOrderId,
+      deviceUid: uid,
+      employeeId: employee.id,
+    );
+    final runtimeKey =
+        '$resolvedRestaurantId::$resolvedBranchId::$cleanOrderId::$uid::$captureSessionId';
+    if (_confirmedCaptureSessionsInProcess.contains(runtimeKey)) {
+      return captureSessionId;
+    }
+    final response = await _localOrderCaptureSubmitter.begin({
+      'restaurantId': resolvedRestaurantId,
+      'branchId': resolvedBranchId,
+      'orderId': cleanOrderId,
+      'captureSessionId': captureSessionId,
+    });
+    if (response['captureSessionId'] != captureSessionId ||
+        response['state'] != 'pending') {
+      throw StateError('El servidor no confirmo la captura pendiente.');
+    }
+    await store.markCaptureSessionConfirmed(
+      restaurantId: resolvedRestaurantId,
+      branchId: resolvedBranchId,
+      orderId: cleanOrderId,
+      deviceUid: uid,
+      captureSessionId: captureSessionId,
+    );
+    _confirmedCaptureSessionsInProcess.add(runtimeKey);
+    return captureSessionId;
+  }
+
+  Future<void> markLocalOrderCaptureChanged({
+    required String orderId,
+    String? restaurantId,
+    String? branchId,
+    String? expectedCaptureSessionId,
+  }) async {
+    final resolvedRestaurantId =
+        restaurantId ?? AppSession.instance.currentRestaurantId;
+    final resolvedBranchId = branchId ?? AppSession.instance.currentBranchId;
+    final captureSessionId = await ensureLocalOrderCaptureSession(
+      orderId: orderId,
+      restaurantId: resolvedRestaurantId,
+      branchId: resolvedBranchId,
+    );
+    if (expectedCaptureSessionId != null &&
+        expectedCaptureSessionId != captureSessionId) {
+      throw StateError(
+        'La sesion local no coincide con el envio pendiente; conserva el borrador para recuperarlo.',
+      );
+    }
+    final response = await _localOrderCaptureSubmitter.markChanged({
+      'restaurantId': resolvedRestaurantId,
+      'branchId': resolvedBranchId,
+      'orderId': orderId.trim(),
+      'captureSessionId': captureSessionId,
+    });
+    if (response['captureSessionId'] != captureSessionId ||
+        response['state'] != 'pending') {
+      throw StateError('El servidor no confirmo la proteccion del borrador.');
+    }
+  }
+
   Future<bool> hasPendingLocalOrderCaptureSubmission({
     required String orderId,
     String? restaurantId,
@@ -11313,6 +11401,105 @@ class TacoPosRepository {
       restaurantId: restaurantId,
       branchId: branchId,
     );
+  }
+
+  Future<List<Map<String, dynamic>>> getPendingOrderCaptureSessionsOnce({
+    required String orderId,
+    required String restaurantId,
+    required String branchId,
+  }) async {
+    final snapshot = await _db
+        .collection('restaurants')
+        .doc(restaurantId)
+        .collection('orders')
+        .doc(orderId)
+        .collection('captureSessions')
+        .where('branchId', isEqualTo: branchId)
+        .where('state', isEqualTo: 'pending')
+        .get(const GetOptions(source: Source.server));
+    return snapshot.docs
+        .map((doc) => {'captureSessionId': doc.id, ...doc.data()})
+        .where(
+          (data) =>
+              data['restaurantId'] == restaurantId &&
+              data['branchId'] == branchId &&
+              data['orderId'] == orderId,
+        )
+        .toList(growable: false);
+  }
+
+  Future<void> discardEmptyLocalOrderCaptureSession({
+    required String orderId,
+    required String restaurantId,
+    required String branchId,
+    required String captureSessionId,
+    required String reason,
+  }) async {
+    final employee = AppSession.instance.employee;
+    final uid = _auth.currentUser?.uid.trim() ?? '';
+    if (employee == null || uid.isEmpty) {
+      throw StateError('Inicia sesion nuevamente para descartar la captura.');
+    }
+    final store = await _localOrderCaptureStore;
+    final metadata = await store.getCaptureSessionMetadata(
+      restaurantId: restaurantId,
+      branchId: branchId,
+      orderId: orderId,
+      deviceUid: uid,
+    );
+    if (metadata?['captureSessionId'] != captureSessionId ||
+        metadata?['employeeId'] != employee.id) {
+      throw StateError('La captura no pertenece a la sesion local actual.');
+    }
+    final lines = await store.loadLines(
+      restaurantId: restaurantId,
+      branchId: branchId,
+      orderId: orderId,
+    );
+    final submission = await store.pendingSubmission(
+      restaurantId: restaurantId,
+      branchId: branchId,
+      orderId: orderId,
+    );
+    if (lines.isNotEmpty || submission != null) {
+      throw StateError(
+        'La captura contiene productos o un envio incierto; debe recuperarse, no descartarse.',
+      );
+    }
+    await _localOrderCaptureSubmitter.discard({
+      'restaurantId': restaurantId,
+      'branchId': branchId,
+      'orderId': orderId,
+      'captureSessionId': captureSessionId,
+      'emptyConfirmed': true,
+      'reason': reason,
+    });
+    await store.clearCaptureSession(
+      restaurantId: restaurantId,
+      branchId: branchId,
+      orderId: orderId,
+      deviceUid: uid,
+      captureSessionId: captureSessionId,
+    );
+    _confirmedCaptureSessionsInProcess.remove(
+      '$restaurantId::$branchId::$orderId::$uid::$captureSessionId',
+    );
+  }
+
+  Future<void> resolveStaleLocalOrderCapture({
+    required String orderId,
+    required String restaurantId,
+    required String branchId,
+    required String captureSessionId,
+    required String reason,
+  }) async {
+    await _localOrderCaptureSubmitter.adminResolve({
+      'restaurantId': restaurantId,
+      'branchId': branchId,
+      'orderId': orderId,
+      'captureSessionId': captureSessionId,
+      'reason': reason,
+    });
   }
 
   Future<PosOrder> getOrderForLocalCaptureRecovery(
@@ -11419,6 +11606,11 @@ class TacoPosRepository {
     if (line.orderId.isEmpty || operationId.trim().isEmpty) {
       throw StateError('No se pudo identificar la captura local.');
     }
+    await markLocalOrderCaptureChanged(
+      orderId: line.orderId,
+      restaurantId: line.restaurantId,
+      branchId: line.branchId,
+    );
     final lines = await (await _localOrderCaptureStore).addTap(
       line,
       operationId: operationId,
@@ -11438,6 +11630,11 @@ class TacoPosRepository {
     required String restaurantId,
     required String branchId,
   }) async {
+    await markLocalOrderCaptureChanged(
+      orderId: orderId,
+      restaurantId: restaurantId,
+      branchId: branchId,
+    );
     final lines = await (await _localOrderCaptureStore).adjustQty(
       id: itemId,
       delta: delta,
@@ -11457,6 +11654,7 @@ class TacoPosRepository {
     if (AppSession.instance.employee == null) {
       throw StateError('Inicia sesion nuevamente.');
     }
+    await markLocalOrderCaptureChanged(orderId: orderId);
     await (await _localOrderCaptureStore).setQty(
       id: itemId,
       qty: qty,
@@ -11490,16 +11688,34 @@ class TacoPosRepository {
       branchId: resolvedBranchId,
       orderId: orderId.trim(),
     );
-    final submission =
-        existing ??
-        await store.freeze(
-          restaurantId: resolvedRestaurantId,
-          branchId: resolvedBranchId,
-          orderId: orderId.trim(),
-          sendToKitchen: sendToKitchen,
-        );
+    var submission = existing;
+    if (submission == null || submission.captureSessionId.isEmpty) {
+      final captureSessionId = await ensureLocalOrderCaptureSession(
+        orderId: orderId.trim(),
+        restaurantId: resolvedRestaurantId,
+        branchId: resolvedBranchId,
+      );
+      submission = submission == null
+          ? await store.freeze(
+              restaurantId: resolvedRestaurantId,
+              branchId: resolvedBranchId,
+              orderId: orderId.trim(),
+              sendToKitchen: sendToKitchen,
+              captureSessionId: captureSessionId,
+            )
+          : await store.bindCaptureSessionToSubmission(
+              submission: submission,
+              captureSessionId: captureSessionId,
+            );
+    }
+    await markLocalOrderCaptureChanged(
+      orderId: orderId.trim(),
+      restaurantId: resolvedRestaurantId,
+      branchId: resolvedBranchId,
+      expectedCaptureSessionId: submission.captureSessionId,
+    );
     developer.log(
-      '[TacoPOS][LocalCapture.callableStart] orderId=${orderId.trim()} submissionId=${submission.id} payloadLines=${submission.lines.length} sendToKitchen=$sendToKitchen',
+      '[TacoPOS][LocalCapture.callableStart] orderId=${orderId.trim()} submissionId=${submission.id} captureSessionId=${submission.captureSessionId} payloadLines=${submission.lines.length} sendToKitchen=$sendToKitchen',
     );
     late Map<String, dynamic> response;
     try {
@@ -11540,6 +11756,8 @@ class TacoPosRepository {
       (quantity, line) => quantity + line.qty,
     );
     if (response['submissionId'] != submission.id ||
+        (submission.captureSessionId.isNotEmpty &&
+            response['captureSessionId'] != submission.captureSessionId) ||
         response['payloadHash'] != submission.payloadHash ||
         response['acceptedLineCount'] != submission.lines.length ||
         response['acceptedQty'] != expectedQty) {
@@ -11557,6 +11775,14 @@ class TacoPosRepository {
         .get(const GetOptions(source: Source.server));
     reconciliationTimer.stop();
     await store.complete(submission);
+    final completedCaptureSessionId = submission.captureSessionId;
+    _confirmedCaptureSessionsInProcess.removeWhere(
+      (key) =>
+          key.startsWith(
+            '$resolvedRestaurantId::$resolvedBranchId::${orderId.trim()}::',
+          ) &&
+          key.endsWith('::$completedCaptureSessionId'),
+    );
     submitTimer.stop();
     developer.log(
       '[TacoPOS][LocalCapture.completed] orderId=${orderId.trim()} submissionId=${submission.id} reconciliationMs=${reconciliationTimer.elapsedMilliseconds} totalElapsedMs=${submitTimer.elapsedMilliseconds}',
@@ -12386,6 +12612,7 @@ class TacoPosRepository {
             order,
           );
         }
+        _throwIfOrderHasPendingCaptures(order);
         // Commit only the exact state the operator confirmed.
         state.ensureMatchesScope();
         final items = state.items.map(OrderItem.fromDoc).toList();
@@ -12545,6 +12772,7 @@ class TacoPosRepository {
             order,
           );
         }
+        _throwIfOrderHasPendingCaptures(order);
         state.ensureMatchesScope();
         _validateEmptyOrderClosable(
           order,
@@ -14093,6 +14321,7 @@ class TacoPosRepository {
         .doc(orderId)
         .get(const GetOptions(source: Source.server));
     final order = PosOrder.fromDoc(orderDoc);
+    _throwIfOrderHasPendingCaptures(order);
     if (order.orderType != 'takeout' || order.platformId == 'en_persona') {
       throw StateError('Este pedido no aplica para pago en plataforma.');
     }
@@ -14168,6 +14397,7 @@ class TacoPosRepository {
     }
 
     final order = PosOrder.fromDoc(orderDoc);
+    _throwIfOrderHasPendingCaptures(order);
     await _ensureKitchenReadyForPayment(orderId);
     final itemsSnapshot = await orderRef
         .collection('items')
@@ -14713,6 +14943,14 @@ class TacoPosRepository {
 
   String _shortLogFolio(String id) => id.length <= 6 ? id : id.substring(0, 6);
 
+  void _throwIfOrderHasPendingCaptures(PosOrder order) {
+    if (order.pendingCaptureCount > 0) {
+      throw StateError(
+        'No se puede cobrar esta orden. Hay ${order.pendingCaptureCount} captura(s) pendiente(s) de enviar desde otro dispositivo.',
+      );
+    }
+  }
+
   Future<bool> _commitNonFinalPaymentTransaction({
     required PosOrder expectedOrder,
     required DocumentReference<Map<String, dynamic>> paymentRef,
@@ -14743,6 +14981,7 @@ class TacoPosRepository {
       if (!isActiveOrderState(freshOrder)) {
         throw StateError('La cuenta ya fue cerrada o cancelada.');
       }
+      _throwIfOrderHasPendingCaptures(freshOrder);
       if (freshOrder.captureRevision != expectedOrder.captureRevision) {
         throw StateError(
           'La orden cambio durante el cobro. Actualiza y reintenta el pago.',
@@ -14782,6 +15021,7 @@ class TacoPosRepository {
           discount: discount,
         ),
         'captureRevision': FieldValue.increment(1),
+        'captureCoordinatorRevision': FieldValue.increment(1),
         'updatedAt': FieldValue.serverTimestamp(),
       });
       if (discount != null && discount.discountAmount > 0) {
@@ -14855,6 +15095,7 @@ class TacoPosRepository {
           throw StateError('La orden ya no existe.');
         }
         final freshOrder = PosOrder.fromDoc(freshOrderDoc);
+        _throwIfOrderHasPendingCaptures(freshOrder);
         if (freshOrder.captureRevision != order.captureRevision) {
           throw StateError(
             'La orden cambio durante el cobro. Actualiza y reintenta el pago.',
@@ -14921,6 +15162,7 @@ class TacoPosRepository {
             ),
             'paidAt': FieldValue.serverTimestamp(),
             'captureRevision': FieldValue.increment(1),
+            'captureCoordinatorRevision': FieldValue.increment(1),
             ..._currentBranchFields,
             'updatedAt': FieldValue.serverTimestamp(),
           });
@@ -15059,6 +15301,7 @@ class TacoPosRepository {
           ...folioFields,
           'paidAt': now,
           'captureRevision': FieldValue.increment(1),
+          'captureCoordinatorRevision': FieldValue.increment(1),
           ..._currentBranchFields,
           'updatedAt': now,
         });
@@ -15952,6 +16195,7 @@ class TacoPosRepository {
         ..._orderAggregateSnapshotFromPayments(totals: totals, order: order),
         'paidAt': FieldValue.delete(),
         'captureRevision': FieldValue.increment(1),
+        'captureCoordinatorRevision': FieldValue.increment(1),
         'updatedAt': now,
       });
       if (!activityDoc.exists) {
@@ -16937,6 +17181,7 @@ class TacoPosRepository {
           transaction.update(orderRef, {
             ...updates,
             'captureRevision': FieldValue.increment(1),
+            'captureCoordinatorRevision': FieldValue.increment(1),
             'updatedAt': FieldValue.serverTimestamp(),
           });
         });

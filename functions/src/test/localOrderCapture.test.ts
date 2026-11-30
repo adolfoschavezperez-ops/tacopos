@@ -3,7 +3,11 @@ import * as assert from "assert";
 import {createHash} from "crypto";
 import * as admin from "firebase-admin";
 import {
+  beginLocalOrderCaptureCore,
+  discardLocalOrderCaptureCore,
+  markLocalOrderCaptureChangedCore,
   resolveLocalOrderCaptureSubmissionCore,
+  resolveStaleLocalOrderCaptureCore,
   submitLocalOrderCaptureCore,
 } from "../index";
 
@@ -39,6 +43,230 @@ describe("submitLocalOrderCapture transaction", () => {
     assert.equal(items.docs[0].data().kitchenStatus, "sent");
     assert.equal(batches.size, 1);
     assert.equal(marker.exists, true);
+  });
+
+  it("registers a durable server capture session idempotently before local edits", async () => {
+    const begin = {restaurantId, branchId, orderId, captureSessionId: "capture-session-a"};
+    const first = await beginLocalOrderCaptureCore(db, begin, context()) as Record<string, unknown>;
+    const retry = await beginLocalOrderCaptureCore(db, begin, context()) as Record<string, unknown>;
+    const order = (await root.collection("orders").doc(orderId).get()).data()!;
+    const session = (await root.collection("orders").doc(orderId).collection("captureSessions").doc("capture-session-a").get()).data()!;
+    assert.equal(first.alreadyRegistered, false);
+    assert.equal(retry.alreadyRegistered, true);
+    assert.equal(order.pendingCaptureCount, 1);
+    assert.equal(order.captureCoordinatorRevision, 1);
+    assert.equal(session.state, "pending");
+    assert.equal(session.createdBy, uid);
+    assert.equal(Object.keys(session).some((key) => /product|price|amount|qty/i.test(key)), false);
+  });
+
+  it("rejects capture begin after an order becomes terminal", async () => {
+    await root.collection("orders").doc(orderId).update({status: "paid", paymentStatus: "paid"});
+    await assert.rejects(
+      () => beginLocalOrderCaptureCore(db, {restaurantId, branchId, orderId, captureSessionId: "capture-terminal"}, context()),
+      /failed-precondition|pagada o cancelada/i,
+    );
+    assert.equal((await root.collection("orders").doc(orderId).get()).data()?.pendingCaptureCount ?? 0, 0);
+  });
+
+  it("only submission for its own generation resolves one pending slot", async () => {
+    await root.collection("devices").doc("device-b").set({active: true, restaurantId, branchId, branchName: "Sucursal A", employeeId: "waiter-b"});
+    await root.collection("employees").doc("waiter-b").set({name: "Mesero B", active: true, canTakeOrders: true});
+    const secondContext = {auth: {uid: "device-b"}, app: {appId: "emulator"}};
+    await beginAndMarkCapture("session-a", context());
+    await beginAndMarkCapture("session-b", secondContext);
+    assert.equal((await root.collection("orders").doc(orderId).get()).data()?.pendingCaptureCount, 2);
+
+    const firstRequest = {...requestFor("submission-session-a", [line("line-session-a", 1, 10)]), captureSessionId: "session-a"};
+    await submitLocalOrderCaptureCore(db, firstRequest, context());
+    const afterA = (await root.collection("orders").doc(orderId).get()).data()!;
+    assert.equal(afterA.pendingCaptureCount, 1);
+    assert.equal((await root.collection("orders").doc(orderId).collection("captureSessions").doc("session-b").get()).data()?.state, "pending");
+    // Replaying the frozen submission returns its marker and cannot decrement
+    // the other device's generation.
+    await submitLocalOrderCaptureCore(db, firstRequest, context());
+    assert.equal((await root.collection("orders").doc(orderId).get()).data()?.pendingCaptureCount, 1);
+
+    const secondLine = {...line("line-session-b", 1, 10), deviceUid: "device-b", employeeId: "waiter-b", employeeName: "Mesero B"};
+    await submitLocalOrderCaptureCore(
+      db,
+      {...requestFor("submission-session-b", [secondLine]), captureSessionId: "session-b"},
+      secondContext,
+    );
+    const [finalOrder, items, batches] = await Promise.all([
+      root.collection("orders").doc(orderId).get(),
+      root.collection("orders").doc(orderId).collection("items").get(),
+      root.collection("orders").doc(orderId).collection("kitchenBatches").get(),
+    ]);
+    assert.equal(finalOrder.data()?.pendingCaptureCount, 0);
+    assert.equal(items.size, 2);
+    assert.equal(items.docs.reduce((sum, item) => sum + Number(item.data().qty), 0), 2);
+    assert.equal(batches.size, 2);
+  });
+
+  it("supports interleaved tablet submissions while another device has an unsent second round", async () => {
+    await root.collection("products").doc("taco").update({price: 30});
+    await root.collection("products").doc("soda").set({
+      name: "Refresco", categoryName: "Bebidas", active: true,
+      sendToKitchen: false, affectsKitchenStock: false, price: 25,
+    });
+    await root.collection("products").doc("dessert").set({
+      name: "Jericalla", categoryName: "Postres", active: true,
+      sendToKitchen: false, affectsKitchenStock: false, price: 25,
+    });
+    await root.collection("devices").doc("device-b").set({active: true, restaurantId, branchId, branchName: "Sucursal A", employeeId: "waiter-b"});
+    await root.collection("employees").doc("waiter-b").set({name: "Mesero B", active: true, canTakeOrders: true});
+    const tabletB = {auth: {uid: "device-b"}, app: {appId: "emulator"}};
+
+    await beginAndMarkCapture("round-one-a", context());
+    const fiveTacos = line("line-five-tacos", 5, 30);
+    const firstSoda = {...line("line-soda-a", 1, 25), productId: "soda", productName: "Refresco", categoryId: "drinks", categoryName: "Bebidas", sendToKitchen: false};
+    await submitLocalOrderCaptureCore(
+      db,
+      {...requestFor("submission-round-one-a", [fiveTacos, firstSoda]), captureSessionId: "round-one-a"},
+      context(),
+    );
+    assert.equal((await root.collection("orders").doc(orderId).get()).data()?.total, 175);
+
+    // Tablet A stores a dessert locally; only the remote metadata lock exists.
+    await beginAndMarkCapture("round-two-a", context());
+    await beginAndMarkCapture("round-two-b", tabletB);
+    const secondSoda = {...line("line-soda-b", 1, 25), productId: "soda", productName: "Refresco", categoryId: "drinks", categoryName: "Bebidas", sendToKitchen: false, deviceUid: "device-b", employeeId: "waiter-b", employeeName: "Mesero B"};
+    await submitLocalOrderCaptureCore(
+      db,
+      {...requestFor("submission-round-two-b", [secondSoda]), captureSessionId: "round-two-b"},
+      tabletB,
+    );
+    const afterTabletB = (await root.collection("orders").doc(orderId).get()).data()!;
+    assert.equal(afterTabletB.total, 200);
+    assert.equal(afterTabletB.pendingCaptureCount, 1);
+
+    const jericalla = {...line("line-jericalla", 1, 25), productId: "dessert", productName: "Jericalla", categoryId: "dessert", categoryName: "Postres", sendToKitchen: false};
+    const finalResult = await submitLocalOrderCaptureCore(
+      db,
+      {...requestFor("submission-round-two-a", [jericalla]), captureSessionId: "round-two-a"},
+      context(),
+    ) as Record<string, unknown>;
+    const [finalOrder, items, batches] = await Promise.all([
+      root.collection("orders").doc(orderId).get(),
+      root.collection("orders").doc(orderId).collection("items").get(),
+      root.collection("orders").doc(orderId).collection("kitchenBatches").get(),
+    ]);
+    assert.equal(finalOrder.data()?.total, 225);
+    assert.equal(finalOrder.data()?.pendingTotal, 225);
+    assert.equal(finalOrder.data()?.pendingCaptureCount, 0);
+    assert.equal(items.size, 4);
+    assert.equal(items.docs.reduce((sum, item) => sum + Number(item.data().qty), 0), 8);
+    assert.equal(batches.size, 1);
+    assert.equal(batches.docs[0].data().itemCount, 1);
+    assert.equal(
+      items.docs.filter((item) => item.data().sendToKitchen === true)
+        .reduce((sum, item) => sum + Number(item.data().qty), 0),
+      5,
+    );
+    assert.equal(finalResult.sentCount, 0);
+  });
+
+  it("refuses a legacy send while a remote generation is pending", async () => {
+    await beginLocalOrderCaptureCore(db, {restaurantId, branchId, orderId, captureSessionId: "session-pending"}, context());
+    await assert.rejects(
+      () => submitLocalOrderCaptureCore(db, requestFor("legacy-during-pending", [line("line-legacy", 1, 10)]), context()),
+      /failed-precondition|capturas pendientes/i,
+    );
+    assert.equal((await root.collection("orders").doc(orderId).collection("items").get()).size, 0);
+    assert.equal((await root.collection("orders").doc(orderId).get()).data()?.pendingCaptureCount, 1);
+  });
+
+  it("requires a server mutation marker before accepting a session-bound submit", async () => {
+    const captureSessionId = "session-must-mark";
+    await beginLocalOrderCaptureCore(db, {restaurantId, branchId, orderId, captureSessionId}, context());
+    const request = {...requestFor("submission-must-mark", [line("line-must-mark", 1, 10)]), captureSessionId};
+    await assert.rejects(
+      () => submitLocalOrderCaptureCore(db, request, context()),
+      /failed-precondition|marcarse antes/i,
+    );
+    const orderAfterReject = (await root.collection("orders").doc(orderId).get()).data()!;
+    assert.equal(orderAfterReject.pendingCaptureCount, 1);
+    assert.equal((await root.collection("orders").doc(orderId).collection("items").get()).size, 0);
+    await markLocalOrderCaptureChangedCore(db, {restaurantId, branchId, orderId, captureSessionId}, context());
+    const result = await submitLocalOrderCaptureCore(db, request, context()) as Record<string, unknown>;
+    assert.equal(result.acceptedQty, 1);
+    assert.equal((await root.collection("orders").doc(orderId).get()).data()?.pendingCaptureCount, 0);
+  });
+
+  it("allows owner discard only with explicit empty confirmation and audits it", async () => {
+    await beginLocalOrderCaptureCore(db, {restaurantId, branchId, orderId, captureSessionId: "session-empty"}, context());
+    await assert.rejects(
+      () => discardLocalOrderCaptureCore(db, {restaurantId, branchId, orderId, captureSessionId: "session-empty", emptyConfirmed: false, reason: "empty"}, context()),
+      /invalid-argument|Confirma/i,
+    );
+    const result = await discardLocalOrderCaptureCore(
+      db,
+      {restaurantId, branchId, orderId, captureSessionId: "session-empty", emptyConfirmed: true, reason: "Verificado vacio por empleado"},
+      context(),
+    ) as Record<string, unknown>;
+    assert.equal(result.state, "resolved");
+    assert.equal((await root.collection("orders").doc(orderId).get()).data()?.pendingCaptureCount, 0);
+    assert.equal((await root.collection("activityLog").doc("capture_session_discard_session-empty").get()).exists, true);
+  });
+
+  it("does not allow owner discard after the server marked local changes", async () => {
+    const captureSessionId = "session-with-local-changes";
+    await beginLocalOrderCaptureCore(db, {restaurantId, branchId, orderId, captureSessionId}, context());
+    await markLocalOrderCaptureChangedCore(db, {restaurantId, branchId, orderId, captureSessionId}, context());
+    await assert.rejects(
+      () => discardLocalOrderCaptureCore(
+        db,
+        {restaurantId, branchId, orderId, captureSessionId, emptyConfirmed: true, reason: "Se confirma que esta vacia"},
+        context(),
+      ),
+      /failed-precondition|envio cuyo resultado/i,
+    );
+    assert.equal((await root.collection("orders").doc(orderId).get()).data()?.pendingCaptureCount, 1);
+    assert.equal((await root.collection("orders").doc(orderId).collection("captureSessions").doc(captureSessionId).get()).data()?.state, "pending");
+  });
+
+  it("requires an authorized administrator and records stale-session resolution", async () => {
+    await beginLocalOrderCaptureCore(db, {restaurantId, branchId, orderId, captureSessionId: "session-stale"}, context());
+    await assert.rejects(
+      () => resolveStaleLocalOrderCaptureCore(db, {restaurantId, branchId, orderId, captureSessionId: "session-stale", reason: "A detailed reason for recovery"}, context()),
+      /permission-denied|autorizacion administrativa/i,
+    );
+    await root.collection("devices").doc("admin-device").set({active: true, restaurantId, branchId, employeeId: "admin"});
+    await root.collection("employees").doc("admin").set({name: "Admin", active: true, canViewAdmin: true});
+    const result = await resolveStaleLocalOrderCaptureCore(
+      db,
+      {restaurantId, branchId, orderId, captureSessionId: "session-stale", reason: "Se verifico con el equipo que no hay resultado recuperable"},
+      {auth: {uid: "admin-device"}, app: {appId: "emulator"}},
+    ) as Record<string, unknown>;
+    assert.equal(result.state, "resolved");
+    assert.equal((await root.collection("orders").doc(orderId).get()).data()?.pendingCaptureCount, 0);
+    assert.equal((await root.collection("activityLog").doc("capture_session_admin_resolution_session-stale").get()).data()?.eventType, "local_capture_admin_resolved");
+  });
+
+  it("admin cannot resolve a pending capture from another branch", async () => {
+    await root.collection("devices").doc("admin-device").set({active: true, restaurantId, branchId, employeeId: "admin"});
+    await root.collection("employees").doc("admin").set({name: "Admin", active: true, canViewAdmin: true});
+    await root.collection("orders").doc("foreign-order").set({
+      restaurantId, branchId: "branch-b", status: "open", paymentStatus: "pending",
+      pendingCaptureCount: 1, captureRevision: 1, captureCoordinatorRevision: 1,
+    });
+    await root.collection("orders").doc("foreign-order").collection("captureSessions").doc("foreign-session").set({
+      restaurantId, branchId: "branch-b", orderId: "foreign-order",
+      captureSessionId: "foreign-session", createdBy: "other-device",
+      deviceId: "other-device", employeeId: "other-waiter", state: "pending",
+    });
+
+    await assert.rejects(
+      () => resolveStaleLocalOrderCaptureCore(
+        db,
+        {restaurantId, branchId, orderId: "foreign-order", captureSessionId: "foreign-session", reason: "Sucursal A intento resolver una captura de otra sucursal"},
+        {auth: {uid: "admin-device"}, app: {appId: "emulator"}},
+      ),
+      /permission-denied|no pertenece a la sucursal/i,
+    );
+    assert.equal((await root.collection("orders").doc("foreign-order").get()).data()?.pendingCaptureCount, 1);
+    assert.equal((await root.collection("orders").doc("foreign-order").collection("captureSessions").doc("foreign-session").get()).data()?.state, "pending");
   });
 
   it("same submission retry does not duplicate quantity or batch", async () => {
@@ -295,6 +523,12 @@ async function seedBase() {
     grossSubtotal: 0, netTotal: 0, paidTotal: 0, pendingTotal: 0, captureRevision: 0,
     businessDate: "2026-11-23",
   });
+}
+
+async function beginAndMarkCapture(captureSessionId: string, authContext: ReturnType<typeof context>) {
+  const data = {restaurantId, branchId, orderId, captureSessionId};
+  await beginLocalOrderCaptureCore(db, data, authContext);
+  await markLocalOrderCaptureChangedCore(db, data, authContext);
 }
 
 function line(id: string, qty: number, unitPrice: number) {

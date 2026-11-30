@@ -7,10 +7,21 @@ import {
   shouldAssertSafeFunctionsTestEnvironment,
 } from "./testEnvironment";
 import {
+  beginLocalOrderCaptureCore,
+  discardLocalOrderCaptureCore,
+  markLocalOrderCaptureChangedCore,
+  resolveStaleLocalOrderCaptureCore,
   resolveLocalOrderCaptureSubmissionCore,
   submitLocalOrderCaptureCore,
 } from "./localOrderCapture";
-export {resolveLocalOrderCaptureSubmissionCore, submitLocalOrderCaptureCore};
+export {
+  beginLocalOrderCaptureCore,
+  discardLocalOrderCaptureCore,
+  markLocalOrderCaptureChangedCore,
+  resolveStaleLocalOrderCaptureCore,
+  resolveLocalOrderCaptureSubmissionCore,
+  submitLocalOrderCaptureCore,
+};
 
 if (shouldAssertSafeFunctionsTestEnvironment()) {
   assertSafeFunctionsTestEnvironment();
@@ -138,6 +149,42 @@ export const submitLocalOrderCapture = onCall(
     consumeAppCheckToken: true,
   },
   async (request) => submitLocalOrderCaptureCore(db, request.data, request),
+);
+
+export const beginLocalOrderCapture = onCall(
+  {
+    region,
+    enforceAppCheck: enforceCaptureAppCheck,
+    consumeAppCheckToken: true,
+  },
+  async (request) => beginLocalOrderCaptureCore(db, request.data, request),
+);
+
+export const markLocalOrderCaptureChanged = onCall(
+  {
+    region,
+    enforceAppCheck: enforceCaptureAppCheck,
+    consumeAppCheckToken: true,
+  },
+  async (request) => markLocalOrderCaptureChangedCore(db, request.data, request),
+);
+
+export const discardLocalOrderCapture = onCall(
+  {
+    region,
+    enforceAppCheck: enforceCaptureAppCheck,
+    consumeAppCheckToken: true,
+  },
+  async (request) => discardLocalOrderCaptureCore(db, request.data, request),
+);
+
+export const resolveStaleLocalOrderCapture = onCall(
+  {
+    region,
+    enforceAppCheck: enforceCaptureAppCheck,
+    consumeAppCheckToken: true,
+  },
+  async (request) => resolveStaleLocalOrderCaptureCore(db, request.data, request),
 );
 
 export const resolveLocalOrderCaptureSubmission = onCall(

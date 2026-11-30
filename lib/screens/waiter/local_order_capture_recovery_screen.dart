@@ -88,6 +88,48 @@ class _LocalOrderCaptureRecoveryScreenState
     }
   }
 
+  Future<void> _discardEmptySession(
+    LocalOrderCaptureRecoveryEntry entry,
+  ) async {
+    final sessionId = entry.captureSessionMetadata?['captureSessionId'];
+    if (sessionId is! String || sessionId.isEmpty) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Descartar captura vacía'),
+        content: const Text(
+          'Confirma únicamente si esta tablet no guardó productos y no existe un envío cuyo resultado sea incierto. El servidor registrará esta resolución.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Volver'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Confirmar captura vacía'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    try {
+      await widget.repository.discardEmptyLocalOrderCaptureSession(
+        orderId: entry.orderId,
+        restaurantId: entry.restaurantId,
+        branchId: entry.branchId,
+        captureSessionId: sessionId,
+        reason: 'El empleado confirmó que no hay productos ni envío incierto.',
+      );
+      if (mounted) setState(_load);
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('No se descartó la captura: $error')),
+      );
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final employee = AppSession.instance.employee;
@@ -135,6 +177,7 @@ class _LocalOrderCaptureRecoveryScreenState
                     entry: entries[index],
                     opening: _opening.contains(entries[index].orderId),
                     onOpen: () => _open(entries[index]),
+                    onDiscardEmpty: () => _discardEmptySession(entries[index]),
                   ),
                 );
               },
@@ -148,15 +191,18 @@ class _RecoveryEntryCard extends StatelessWidget {
     required this.entry,
     required this.opening,
     required this.onOpen,
+    required this.onDiscardEmpty,
   });
 
   final LocalOrderCaptureRecoveryEntry entry;
   final bool opening;
   final VoidCallback onOpen;
+  final VoidCallback onDiscardEmpty;
 
   @override
   Widget build(BuildContext context) {
     final lines = entry.visibleLines;
+    final hasSession = entry.captureSessionMetadata != null;
     final status = entry.submission == null
         ? 'Borrador local sin enviar'
         : 'Envío pendiente de confirmación';
@@ -193,6 +239,10 @@ class _RecoveryEntryCard extends StatelessWidget {
             Text(
               'Empleado: ${entry.employeeNames.isEmpty ? 'No disponible' : entry.employeeNames}',
             ),
+            if (hasSession)
+              Text(
+                'Dispositivo: ${entry.captureSessionMetadata?['deviceUid'] ?? 'Esta tablet'}',
+              ),
             Text('Capturada: $capturedAt'),
             const Divider(height: 20),
             for (final line in lines)
@@ -202,14 +252,16 @@ class _RecoveryEntryCard extends StatelessWidget {
                   '${line.qty} × ${line.productName} · Persona ${line.personNumber}',
                 ),
               ),
-            const SizedBox(height: 8),
-            Row(
-              children: [
-                Text('${entry.quantity} productos'),
-                const Spacer(),
-                MoneyText(value: entry.amount),
-              ],
-            ),
+            if (lines.isNotEmpty || entry.submission != null) ...[
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  Text('${entry.quantity} productos'),
+                  const Spacer(),
+                  MoneyText(value: entry.amount),
+                ],
+              ),
+            ],
             const SizedBox(height: 12),
             FilledButton.icon(
               onPressed: opening ? null : onOpen,
@@ -222,6 +274,12 @@ class _RecoveryEntryCard extends StatelessWidget {
                   : const Icon(Icons.open_in_new),
               label: const Text('Abrir y recuperar orden activa'),
             ),
+            if (hasSession && lines.isEmpty && entry.submission == null)
+              TextButton.icon(
+                onPressed: opening ? null : onDiscardEmpty,
+                icon: const Icon(Icons.delete_outline),
+                label: const Text('Confirmar descarte de captura vacía'),
+              ),
           ],
         ),
       ),

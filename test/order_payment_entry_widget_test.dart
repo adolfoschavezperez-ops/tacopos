@@ -95,6 +95,24 @@ void main() {
     _expectStat(tester, 'Pendiente', 100);
   });
 
+  testWidgets('first local edit waits for the remote capture session', (
+    tester,
+  ) async {
+    final repo = _CheckoutRepository()..failNextSessionBegin = true;
+    await _showOrder(tester, repo);
+
+    await tester.tap(find.text('Producto 30').last);
+    await tester.pumpAndSettle();
+    expect(repo.sessionBeginCalls, 1);
+    expect(repo.localItems, isEmpty);
+
+    await tester.tap(find.text('Producto 30').last);
+    await tester.pumpAndSettle();
+    expect(repo.sessionBeginCalls, 2);
+    expect(repo.localItems, hasLength(1));
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets(
     'pending frozen submission remains recoverable when all visible items are already confirmed',
     (tester) async {
@@ -657,6 +675,9 @@ class _CheckoutRepository implements TacoPosRepository {
   Completer<void>? writeGate;
   Completer<void>? localCaptureGate;
   bool failNextLocalCapture = false;
+  bool failNextSessionBegin = false;
+  bool captureSessionConfirmed = false;
+  int sessionBeginCalls = 0;
   bool pendingSubmission = false;
   bool kitchenProduct = false;
   Completer<List<Payment>>? paymentsGate;
@@ -739,6 +760,9 @@ class _CheckoutRepository implements TacoPosRepository {
     required LocalOrderCaptureLine line,
     required String operationId,
   }) async {
+    if (!captureSessionConfirmed) {
+      throw StateError('Capture session was not confirmed first');
+    }
     await localCaptureGate?.future;
     if (failNextLocalCapture) {
       failNextLocalCapture = false;
@@ -754,6 +778,22 @@ class _CheckoutRepository implements TacoPosRepository {
     String? restaurantId,
     String? branchId,
   }) async => localItems.isNotEmpty;
+
+  @override
+  Future<String> ensureLocalOrderCaptureSession({
+    required String orderId,
+    String? restaurantId,
+    String? branchId,
+  }) async {
+    sessionBeginCalls++;
+    if (failNextSessionBegin) {
+      failNextSessionBegin = false;
+      captureSessionConfirmed = false;
+      throw StateError('Could not start remote capture session');
+    }
+    captureSessionConfirmed = true;
+    return 'capture-session-$orderId-$sessionBeginCalls';
+  }
 
   @override
   Future<bool> hasPendingLocalOrderCaptureSubmission({
@@ -779,6 +819,7 @@ class _CheckoutRepository implements TacoPosRepository {
     _stage('recalculate-server');
     order = _reconciledOrder();
     localItems.clear();
+    captureSessionConfirmed = false;
     pendingSubmission = false;
     return submittedKitchenQty;
   }

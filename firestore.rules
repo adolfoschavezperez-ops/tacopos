@@ -32,6 +32,63 @@ service cloud.firestore {
         validBranchField();
     }
 
+    // The Admin SDK owns capture coordination metadata. Clients may continue
+    // updating ordinary order fields, but cannot forge a pending-count value.
+    function validOrderCreate(restaurantId) {
+      return validCreate(restaurantId) &&
+        (!('pendingCaptureCount' in request.resource.data) ||
+          request.resource.data.pendingCaptureCount == 0) &&
+        (!('captureCoordinatorRevision' in request.resource.data) ||
+          request.resource.data.captureCoordinatorRevision == 0);
+    }
+
+    function keepsCaptureCountUnchanged() {
+      return request.resource.data.get('pendingCaptureCount', 0) ==
+        resource.data.get('pendingCaptureCount', 0);
+    }
+
+    function coordinatorRevisionIsStableOrAdvancesOnce() {
+      let oldRevision = resource.data.get('captureCoordinatorRevision', 0);
+      let newRevision = request.resource.data.get('captureCoordinatorRevision', 0);
+      return newRevision == oldRevision || newRevision == oldRevision + 1;
+    }
+
+    function noTerminalTransitionWhileCapturePending() {
+      return resource.data.get('pendingCaptureCount', 0) == 0 ||
+        !orderIsTerminal(request.resource.data);
+    }
+
+    function parentOrderHasNoPendingCaptures(restaurantId, orderId) {
+      let orderPath = /databases/$(database)/documents/restaurants/$(restaurantId)/orders/$(orderId);
+      return exists(orderPath) &&
+        get(orderPath).data.get('pendingCaptureCount', 0) == 0;
+    }
+
+    // A payment create must atomically touch the same parent order document as
+    // capture start/submit. Rules get() alone is not a transaction conflict
+    // fence; getAfter() verifies the application included the coordinator
+    // revision in the same atomic commit.
+    function paymentCreateSharesOrderTransaction(restaurantId, orderId) {
+      let orderPath = /databases/$(database)/documents/restaurants/$(restaurantId)/orders/$(orderId);
+      let before = get(orderPath).data;
+      let after = getAfter(orderPath).data;
+      return exists(orderPath) &&
+        before.get('pendingCaptureCount', 0) == 0 &&
+        after.get('pendingCaptureCount', 0) == 0 &&
+        after.get('captureCoordinatorRevision', 0) ==
+          before.get('captureCoordinatorRevision', 0) + 1;
+    }
+
+    function paymentUpdateIsCancellationOnly() {
+      return resource.data.get('status', '') in ['active', 'completed', 'paid'] &&
+        request.resource.data.get('status', '') == 'cancelled' &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'status', 'cancelledAt', 'cancelReason', 'cancellationReason',
+          'cancelledBy', 'cancelledByUid', 'cancelledByEmployeeId',
+          'cancelledByEmployeeName', 'updatedAt'
+        ]);
+    }
+
     function validUpdate() {
       return signedIn() &&
         immutableRestaurantId() &&
@@ -531,10 +588,13 @@ service cloud.firestore {
 
       match /orders/{orderId} {
         allow read: if signedIn();
-        allow create: if validCreate(restaurantId);
+        allow create: if validOrderCreate(restaurantId);
         // A terminal order may receive only the same terminal state in a
         // legitimate atomic close; it can never be reopened by a stale client.
         allow update: if validUpdate() &&
+          keepsCaptureCountUnchanged() &&
+          coordinatorRevisionIsStableOrAdvancesOnce() &&
+          noTerminalTransitionWhileCapturePending() &&
           (!orderIsTerminal(resource.data) ||
             terminalOrderFieldsUnchanged() ||
             terminalOrderAdminCorrection(restaurantId));
@@ -543,7 +603,8 @@ service cloud.firestore {
         match /items/{itemId} {
           allow read: if signedIn();
           allow create: if validCreate(restaurantId) &&
-            parentOrderIsEditable(restaurantId, orderId);
+            parentOrderIsEditable(restaurantId, orderId) &&
+            parentOrderHasNoPendingCaptures(restaurantId, orderId);
           allow update: if validUpdate() &&
             (parentOrderIsEditable(restaurantId, orderId) ||
               (isBackofficeAdmin(restaurantId) &&
@@ -561,16 +622,29 @@ service cloud.firestore {
         match /payments/{paymentId} {
           allow read: if signedIn();
           allow create: if validCreate(restaurantId) &&
+            parentOrderHasNoPendingCaptures(restaurantId, orderId) &&
+            paymentCreateSharesOrderTransaction(restaurantId, orderId) &&
             (!('cashSessionId' in request.resource.data) ||
               cashSessionAcceptsMonetaryWrite(
                 restaurantId, request.resource.data.cashSessionId
               ));
           allow update: if validUpdate() &&
+            (parentOrderHasNoPendingCaptures(restaurantId, orderId) ||
+              paymentUpdateIsCancellationOnly()) &&
             (!('cashSessionId' in resource.data) ||
               cashSessionAcceptsMonetaryWrite(
                 restaurantId, resource.data.cashSessionId
               ));
           allow delete: if false;
+        }
+
+        // Capture-session records are created/updated only by trusted callables.
+        // A branch-scoped operational device may read them to explain a payment
+        // barrier, but cannot create, resolve, or delete another device's lock.
+        match /captureSessions/{captureSessionId} {
+          allow read: if signedIn() &&
+            validOperationalDeviceBranch(restaurantId, resource.data.branchId);
+          allow write: if false;
         }
 
         match /kitchenBatches/{batchId} {

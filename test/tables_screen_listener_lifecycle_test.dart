@@ -6,6 +6,7 @@ import 'package:firebase_core_platform_interface/test.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tacopos/core/orders/local_order_capture.dart';
 import 'package:tacopos/models/branch.dart';
 import 'package:tacopos/models/employee.dart';
 import 'package:tacopos/models/order.dart';
@@ -280,6 +281,12 @@ class _TablesRepository implements TacoPosRepository {
     String orderId, {
     bool requireServer = false,
   }) => Stream.value(const []);
+
+  @override
+  Future<List<LocalOrderCaptureRecoveryEntry>> loadLocalOrderCaptureRecoveryEntries({
+    required String restaurantId,
+    required String branchId,
+  }) async => const [];
 
   @override
   Future<GhostOrderReconciliationResult> reconcileGhostOrdersAndTableLinks({

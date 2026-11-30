@@ -28,6 +28,7 @@ class PosOrder {
     this.createdAt,
     this.updatedAt,
     this.captureRevision = 0,
+    this.pendingCaptureCount = 0,
     this.sentToKitchenAt,
     this.paidAt,
     this.cancelledAt,
@@ -109,6 +110,7 @@ class PosOrder {
   final DateTime? createdAt;
   final DateTime? updatedAt;
   final int captureRevision;
+  final int pendingCaptureCount;
   final DateTime? sentToKitchenAt;
   final DateTime? paidAt;
   final DateTime? cancelledAt;
@@ -193,6 +195,9 @@ class PosOrder {
       createdAt: _toDate(data['createdAt']),
       updatedAt: _toDate(data['updatedAt']),
       captureRevision: (data['captureRevision'] as num?)?.toInt() ?? 0,
+      // Missing is the legacy-document default. Present but malformed data
+      // fails closed so a corrupt counter cannot silently enable checkout.
+      pendingCaptureCount: _pendingCaptureCount(data['pendingCaptureCount']),
       sentToKitchenAt: _toDate(data['sentToKitchenAt']),
       paidAt: _toDate(data['paidAt']),
       cancelledAt: _toDate(data['cancelledAt']),
@@ -456,4 +461,15 @@ class PosOrder {
     final parsed = _toDouble(value);
     return parsed == 0 ? null : parsed;
   }
+}
+
+int _pendingCaptureCount(Object? value) {
+  if (value == null) return 0;
+  if (value is num &&
+      value.isFinite &&
+      value >= 0 &&
+      value == value.roundToDouble()) {
+    return value.toInt();
+  }
+  return 1;
 }

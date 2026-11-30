@@ -271,6 +271,7 @@ class LocalOrderCaptureSubmission {
     required this.lineIds,
     required this.sendToKitchen,
     required this.createdAtMicros,
+    this.captureSessionId = '',
     this.schemaVersion = localOrderCaptureSchemaVersion,
   });
 
@@ -283,6 +284,7 @@ class LocalOrderCaptureSubmission {
   final List<String> lineIds;
   final bool sendToKitchen;
   final int createdAtMicros;
+  final String captureSessionId;
   final int schemaVersion;
 
   List<LocalOrderCaptureLine> get lines =>
@@ -302,6 +304,7 @@ class LocalOrderCaptureSubmission {
     'lineIds': lineIds,
     'sendToKitchen': sendToKitchen,
     'createdAtMicros': createdAtMicros,
+    'captureSessionId': captureSessionId,
     'state': 'pending',
   };
 
@@ -322,6 +325,7 @@ class LocalOrderCaptureSubmission {
       lineIds: _strings(data['lineIds']),
       sendToKitchen: data['sendToKitchen'] == true,
       createdAtMicros: _int(data['createdAtMicros']),
+      captureSessionId: _string(data['captureSessionId']),
       schemaVersion: schemaVersion,
     );
   }
@@ -334,6 +338,7 @@ class LocalOrderCaptureRecoveryEntry {
     required this.orderId,
     required this.lines,
     this.submission,
+    this.captureSessionMetadata,
   });
 
   final String restaurantId;
@@ -341,22 +346,30 @@ class LocalOrderCaptureRecoveryEntry {
   final String orderId;
   final List<LocalOrderCaptureLine> lines;
   final LocalOrderCaptureSubmission? submission;
+  final Map<String, dynamic>? captureSessionMetadata;
 
   List<LocalOrderCaptureLine> get visibleLines => submission?.lines ?? lines;
   int get quantity => visibleLines.fold(0, (sum, line) => sum + line.qty);
   double get amount => visibleLines.fold(0, (sum, line) => sum + line.total);
   DateTime get capturedAt => DateTime.fromMicrosecondsSinceEpoch(
     visibleLines.isEmpty
-        ? submission?.createdAtMicros ?? 0
+        ? submission?.createdAtMicros ??
+              _int(captureSessionMetadata?['createdAtMicros'])
         : visibleLines
               .map((line) => line.capturedAtMicros)
               .reduce((a, b) => a < b ? a : b),
   );
-  String get employeeNames => visibleLines
-      .map((line) => line.employeeName.trim())
-      .where((name) => name.isNotEmpty)
-      .toSet()
-      .join(', ');
+  String get employeeNames {
+    final names = visibleLines
+        .map((line) => line.employeeName.trim())
+        .where((name) => name.isNotEmpty)
+        .toSet()
+        .join(', ');
+    return names.isNotEmpty
+        ? names
+        : _string(captureSessionMetadata?['employeeName']);
+  }
+
   String get tableName => visibleLines
       .map(
         (line) => line.tableGroupLabel.isNotEmpty

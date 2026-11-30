@@ -98,6 +98,7 @@ function finalCheckout(d, { restaurantName = RESTAURANT_NAME, tableRelease } = {
       status: 'paid', paymentStatus: 'paid', paidTotal: 300, pendingTotal: 0, monetaryPaid: 300,
       totalLiquidated: 300, paidAt: serverTimestamp(), captureRevision: increment(1),
       ...branchFields(restaurantName), updatedAt: serverTimestamp(),
+      captureCoordinatorRevision: increment(1),
     });
     tx.set(table, tableRelease ?? releasePayload(restaurantName), { merge: true });
   });
