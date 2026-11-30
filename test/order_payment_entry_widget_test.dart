@@ -127,6 +127,74 @@ void main() {
     _expectStat(tester, 'Total', 130);
   });
 
+  testWidgets(
+    'Enviar a Cocina registers local-only non-kitchen products without a kitchen batch',
+    (tester) async {
+      final repo = _CheckoutRepository();
+      await _showOrder(tester, repo);
+      await tester.tap(find.text('Producto 30').last);
+      await tester.pumpAndSettle();
+
+      expect(find.byTooltip('Enviar a Cocina'), findsOneWidget);
+      await tester.tap(find.byTooltip('Enviar a Cocina'));
+      await tester.pumpAndSettle();
+
+      expect(repo.sendModes, [true]);
+      expect(repo.items.length, 3);
+      expect(repo.items.last.sendToKitchen, isFalse);
+      expect(repo.localItems, isEmpty);
+      expect(find.byType(OrderScreen), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'mixed local capture registers all products and sends kitchen work',
+    (tester) async {
+      final repo = _CheckoutRepository()..kitchenProduct = true;
+      await _showOrder(tester, repo);
+      await tester.tap(find.text('Producto 30').last);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Producto 20').last);
+      await tester.pumpAndSettle();
+
+      expect(find.byTooltip('Enviar a Cocina'), findsOneWidget);
+      await tester.tap(find.byTooltip('Enviar a Cocina'));
+      await tester.pumpAndSettle();
+
+      expect(repo.sendModes, [true]);
+      expect(repo.items.length, 4);
+      expect(repo.items[2].sendToKitchen, isTrue);
+      expect(repo.items[3].sendToKitchen, isFalse);
+      expect(repo.localItems, isEmpty);
+      expect(find.byType(OrderScreen), findsNothing);
+    },
+  );
+
+  testWidgets('non-kitchen second round keeps Enviar a Cocina enabled', (
+    tester,
+  ) async {
+    final repo = _CheckoutRepository();
+    repo.items[0] = _item(
+      'base-60',
+      60,
+      sendToKitchen: true,
+      kitchenStatus: 'sent',
+      kitchenBatchId: 'batch-1',
+    );
+    await _showOrder(tester, repo);
+    await tester.tap(find.text('Producto 30').last);
+    await tester.pumpAndSettle();
+
+    expect(find.byTooltip('Enviar a Cocina'), findsOneWidget);
+    await tester.tap(find.byTooltip('Enviar a Cocina'));
+    await tester.pumpAndSettle();
+
+    expect(repo.sendModes, [true]);
+    expect(repo.items.last.sendToKitchen, isFalse);
+    expect(repo.localItems, isEmpty);
+  });
+
   testWidgets('queued local capture keeps the person selected at tap time', (
     tester,
   ) async {
@@ -514,7 +582,13 @@ void _expectStat(WidgetTester tester, String label, double amount) {
   );
 }
 
-OrderItem _item(String id, double price) => OrderItem(
+OrderItem _item(
+  String id,
+  double price, {
+  bool sendToKitchen = false,
+  String kitchenStatus = 'not_required',
+  String? kitchenBatchId,
+}) => OrderItem(
   id: id,
   personNumber: 1,
   personName: 'Persona 1',
@@ -525,8 +599,9 @@ OrderItem _item(String id, double price) => OrderItem(
   unitPrice: price,
   total: price,
   notes: '',
-  sendToKitchen: false,
-  kitchenStatus: 'not_required',
+  sendToKitchen: sendToKitchen,
+  kitchenStatus: kitchenStatus,
+  kitchenBatchId: kitchenBatchId,
   paymentStatus: 'pending',
 );
 
@@ -697,16 +772,15 @@ class _CheckoutRepository implements TacoPosRepository {
     _stage('submit-local');
     sendModes.add(sendToKitchen);
     await writeGate?.future;
-    final submittedQty = localItems.fold<int>(
-      0,
-      (total, item) => total + item.qty,
-    );
+    final submittedKitchenQty = localItems
+        .where((item) => item.sendToKitchen)
+        .fold<int>(0, (total, item) => total + item.qty);
     items.addAll(localItems);
     _stage('recalculate-server');
     order = _reconciledOrder();
     localItems.clear();
     pendingSubmission = false;
-    return submittedQty;
+    return submittedKitchenQty;
   }
 
   @override
@@ -817,7 +891,7 @@ class _CheckoutRepository implements TacoPosRepository {
             'category': kitchenProduct ? 'Tacos' : 'Bebidas',
             'price': price,
             'active': true,
-            'sendToKitchen': kitchenProduct,
+            'sendToKitchen': kitchenProduct && price != 20,
           }),
       ]);
   @override

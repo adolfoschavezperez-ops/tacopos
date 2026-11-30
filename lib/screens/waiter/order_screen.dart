@@ -382,8 +382,10 @@ class _OrderScreenState extends State<OrderScreen> {
 
       showAppSnackBar(
         context,
-        sentCount == 0 && !hadLocalDrafts
-            ? 'No hay productos de cocina para enviar.'
+        sentCount == 0
+            ? hadLocalDrafts
+                  ? 'Pedido actualizado correctamente.'
+                  : 'No hay productos de cocina para enviar.'
             : 'Comanda enviada a cocina.',
         type: sentCount == 0 && !hadLocalDrafts
             ? AppSnackBarType.info
@@ -2373,17 +2375,22 @@ class _TopOrderActions extends StatelessWidget {
     final compact = size.width < 650 || size.height < 750;
     final currentOrder = order;
     final pendingKitchenCount = awaitingKitchenSendItemsCount(items);
+    final hasLocalCapture = items.any(
+      (item) => item.isLocalCaptureDraft && item.qty > 0,
+    );
     final hadKitchenSend = items.any(itemWasSentToKitchen);
     final canSend =
         !busy &&
-        ((canTakeOrders && pendingKitchenCount > 0) ||
+        ((canTakeOrders && (pendingKitchenCount > 0 || hasLocalCapture)) ||
             hasPendingLocalSubmission);
     final sendLabel = sending
         ? 'Enviando comanda…'
         : hasPendingLocalSubmission
         ? 'Reintentar envío pendiente'
         : pendingKitchenCount == 0
-        ? 'Cocina al dia'
+        ? hasLocalCapture
+              ? 'Enviar a Cocina'
+              : 'Cocina al dia'
         : hadKitchenSend
         ? 'Enviar orden extra'
         : 'Enviar a Cocina';
