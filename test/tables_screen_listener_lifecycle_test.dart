@@ -53,6 +53,7 @@ void main() {
     );
     await tester.pumpAndSettle();
 
+    expect(repository.automaticRepairFlags, [false]);
     expect(repository.orderStreamCalls, 1);
     // The nested orders builder attaches once the first nonempty table list arrives.
     repository.tablesFor('aviacion').add([_table('Mesa Uno')]);
@@ -260,6 +261,7 @@ class _TablesRepository implements TacoPosRepository {
   final _orders = <String, _TrackedStream<List<PosOrder>>>{};
   final _tables = <String, _TrackedStream<List<PosTable>>>{};
   int orderStreamCalls = 0;
+  final List<bool> automaticRepairFlags = [];
 
   _TrackedStream<List<PosOrder>> ordersFor(String branch) =>
       _orders.putIfAbsent(branch, _TrackedStream<List<PosOrder>>.new);
@@ -283,7 +285,8 @@ class _TablesRepository implements TacoPosRepository {
   }) => Stream.value(const []);
 
   @override
-  Future<List<LocalOrderCaptureRecoveryEntry>> loadLocalOrderCaptureRecoveryEntries({
+  Future<List<LocalOrderCaptureRecoveryEntry>>
+  loadLocalOrderCaptureRecoveryEntries({
     required String restaurantId,
     required String branchId,
   }) async => const [];
@@ -294,14 +297,18 @@ class _TablesRepository implements TacoPosRepository {
     required String branchId,
     String? businessDate,
     String triggeredBy = 'operational_reconciliation',
-  }) async => GhostOrderReconciliationResult(
-    businessDate: '2026-11-21',
-    branchId: branchId,
-    candidatesChecked: 0,
-    cancelledOrderIds: const [],
-    staleTableLinks: 0,
-    releasedTableLinks: 0,
-  );
+    bool applyAutomaticRepairs = false,
+  }) async {
+    automaticRepairFlags.add(applyAutomaticRepairs);
+    return GhostOrderReconciliationResult(
+      businessDate: '2026-11-21',
+      branchId: branchId,
+      candidatesChecked: 0,
+      cancelledOrderIds: const [],
+      staleTableLinks: 0,
+      releasedTableLinks: 0,
+    );
+  }
 
   Future<void> close() async {
     for (final stream in [..._orders.values, ..._tables.values]) {

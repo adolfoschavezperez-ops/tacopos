@@ -4833,6 +4833,7 @@ class TacoPosRepository {
       branchId: branchId,
       businessDate: businessDate,
       triggeredBy: 'live_operations_viewer',
+      applyAutomaticRepairs: false,
     );
     await for (final _ in _watchOrdersForOperationalDate(
       businessDate,
@@ -7989,6 +7990,7 @@ class TacoPosRepository {
     required String branchId,
     String? businessDate,
     String triggeredBy = 'operational_reconciliation',
+    bool applyAutomaticRepairs = false,
   }) async {
     if (restaurantId.trim() != AppConstants.restaurantId) {
       throw ArgumentError('El restaurante no corresponde a esta sesion.');
@@ -8025,12 +8027,16 @@ class TacoPosRepository {
         paymentsByOrder[order.id] ?? const [],
       ),
     );
-    final repairs = await runInBatches<PosOrder, _GhostOrderRepair?>(
-      ghostCandidates,
-      batchSize: 10,
-      action: (order) =>
-          _autoCancelGhostOrderIfNeeded(order.id, triggeredBy: triggeredBy),
-    );
+    final repairs = applyAutomaticRepairs
+        ? await runInBatches<PosOrder, _GhostOrderRepair?>(
+            ghostCandidates,
+            batchSize: 10,
+            action: (order) => _autoCancelGhostOrderIfNeeded(
+              order.id,
+              triggeredBy: triggeredBy,
+            ),
+          )
+        : const <_GhostOrderRepair?>[];
     final cancelledOrderIds = repairs
         .whereType<_GhostOrderRepair>()
         .map((repair) => repair.orderId)
@@ -8063,11 +8069,13 @@ class TacoPosRepository {
       );
       if (blocker != null) blockers.add(blocker);
     }
-    final cleanup = await _reconcileStaleTableOrderLinks(
-      businessDate: effectiveBusinessDate,
-      blockers: blockers,
-      triggeredBy: triggeredBy,
-    );
+    final cleanup = applyAutomaticRepairs
+        ? await _reconcileStaleTableOrderLinks(
+            businessDate: effectiveBusinessDate,
+            blockers: blockers,
+            triggeredBy: triggeredBy,
+          )
+        : const _TableLinkCleanupResult(stale: 0, released: 0);
     if (cancelledOrderIds.isNotEmpty || cleanup.released > 0) {
       invalidateReportDataCache(
         branchId: branchId,
@@ -8388,6 +8396,7 @@ class TacoPosRepository {
             branchId: branchId,
             businessDate: effectiveBusinessDate,
             triggeredBy: 'operational_summary',
+            applyAutomaticRepairs: false,
           )
         : null;
     final reportData = await getReportDataBundle(
