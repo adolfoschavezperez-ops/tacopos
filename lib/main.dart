@@ -25,6 +25,18 @@ const _emulatorHost = String.fromEnvironment(
   'TACOPOS_EMULATOR_HOST',
   defaultValue: '10.0.2.2',
 );
+const _emulatorAuthPort = int.fromEnvironment(
+  'TACOPOS_AUTH_EMULATOR_PORT',
+  defaultValue: 9099,
+);
+const _emulatorFirestorePort = int.fromEnvironment(
+  'TACOPOS_FIRESTORE_EMULATOR_PORT',
+  defaultValue: 8080,
+);
+const _emulatorFunctionsPort = int.fromEnvironment(
+  'TACOPOS_FUNCTIONS_EMULATOR_PORT',
+  defaultValue: 5001,
+);
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -57,12 +69,24 @@ void main() async {
       'el emulador requiere $_emulatorProjectId.',
     );
   }
+  if (kDebugMode) {
+    debugPrint(
+      '[TacoPOS][FirebaseBoot] emulator=$_useFirebaseEmulators '
+      'project=${Firebase.app().options.projectId} expected=$_emulatorProjectId '
+      'host=$_emulatorHost '
+      'authPort=$_emulatorAuthPort firestorePort=$_emulatorFirestorePort '
+      'functionsPort=$_emulatorFunctionsPort',
+    );
+  }
   if (_useFirebaseEmulators) {
-    FirebaseAuth.instance.useAuthEmulator(_emulatorHost, 9099);
-    FirebaseFirestore.instance.useFirestoreEmulator(_emulatorHost, 8080);
+    FirebaseAuth.instance.useAuthEmulator(_emulatorHost, _emulatorAuthPort);
+    FirebaseFirestore.instance.useFirestoreEmulator(
+      _emulatorHost,
+      _emulatorFirestorePort,
+    );
     FirebaseFunctions.instanceFor(
       region: 'us-central1',
-    ).useFunctionsEmulator(_emulatorHost, 5001);
+    ).useFunctionsEmulator(_emulatorHost, _emulatorFunctionsPort);
   } else {
     await _activateAppCheck();
   }

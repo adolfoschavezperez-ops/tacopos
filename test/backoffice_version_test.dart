@@ -28,6 +28,6 @@ void main() {
   test('Android pubspec version increments for appbundle release', () {
     final pubspec = File('pubspec.yaml').readAsStringSync();
 
-    expect(pubspec, contains('version: 2.0.0-rc.1+32'));
+    expect(pubspec, contains('version: 2.0.0-rc.1+33'));
   });
 }

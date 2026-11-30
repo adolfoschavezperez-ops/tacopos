@@ -287,6 +287,60 @@ describe("submitLocalOrderCapture transaction", () => {
     assert.equal((await root.collection("activityLog").doc("capture_submission_submission-retry").get()).data()?.sendToKitchen, true);
   });
 
+  it("rejects an old submission marker from resolving a new capture generation", async () => {
+    const oldRequest = requestFor("submission-old-generation", [line("line-old-generation", 1, 10)]);
+    await submitLocalOrderCaptureCore(db, oldRequest, context());
+    await beginAndMarkCapture("new-generation", context());
+
+    await assert.rejects(
+      () => submitLocalOrderCaptureCore(
+        db,
+        {...oldRequest, captureSessionId: "new-generation"},
+        context(),
+      ),
+      /failed-precondition|otra generacion/i,
+    );
+    const order = (await root.collection("orders").doc(orderId).get()).data()!;
+    const session = (await root.collection("orders").doc(orderId)
+      .collection("captureSessions").doc("new-generation").get()).data()!;
+    assert.equal(order.pendingCaptureCount, 1);
+    assert.equal(session.state, "pending");
+    assert.equal((await root.collection("orders").doc(orderId).collection("items").get()).size, 1);
+  });
+
+  it("recovers an already-committed legacy +32 submission only when begin bound it first", async () => {
+    const oldRequest = requestFor("submission-legacy-recovery", [line("line-legacy-recovery", 2, 10)]);
+    await submitLocalOrderCaptureCore(db, oldRequest, context());
+    const captureSessionId = "legacy-recovery-session";
+    await beginLocalOrderCaptureCore(db, {
+      restaurantId,
+      branchId,
+      orderId,
+      captureSessionId,
+      legacySubmissionId: oldRequest.id,
+      legacyPayloadHash: oldRequest.payloadHash,
+    }, context());
+    await markLocalOrderCaptureChangedCore(db, {
+      restaurantId, branchId, orderId, captureSessionId,
+    }, context());
+
+    const result = await submitLocalOrderCaptureCore(
+      db,
+      {...oldRequest, captureSessionId},
+      context(),
+    ) as Record<string, unknown>;
+    const [order, items, session] = await Promise.all([
+      root.collection("orders").doc(orderId).get(),
+      root.collection("orders").doc(orderId).collection("items").get(),
+      root.collection("orders").doc(orderId).collection("captureSessions").doc(captureSessionId).get(),
+    ]);
+    assert.equal(result.captureSessionId, captureSessionId);
+    assert.equal(order.data()?.pendingCaptureCount, 0);
+    assert.equal(items.size, 1);
+    assert.equal(items.docs[0].data().qty, 2);
+    assert.equal(session.data()?.state, "resolved");
+  });
+
   it("resolution recovers a committed result after a lost callable response", async () => {
     const request = requestFor("submission-lost-response", [line("line-lost", 2, 10)]);
     const submitted = await submitLocalOrderCaptureCore(db, request, context()) as Record<string, unknown>;

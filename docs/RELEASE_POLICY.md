@@ -88,7 +88,7 @@ prove artifact identity. Do not reuse a `versionCode` already accepted by Play.
 ### TacoPOS Android 2.0.0-rc.1
 
 - Target `versionName`: `2.0.0-rc.1`.
-- Proposed `versionCode`: `32`, **pending Play Console confirmation**.
+- Proposed `versionCode`: `33`, confirmed available by the owner in Google Play Console on 2026-11-30.
 - Do not edit `pubspec.yaml`, build a production AAB, tag, or publish until the
   candidate is separately authorized and all validation gates are clear.
 - Keep the 2.1.0 historical-orders query optimization out of this candidate.

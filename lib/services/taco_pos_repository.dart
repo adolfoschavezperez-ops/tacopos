@@ -11305,6 +11305,7 @@ class TacoPosRepository {
     required String orderId,
     String? restaurantId,
     String? branchId,
+    LocalOrderCaptureSubmission? legacySubmission,
   }) async {
     final employee = AppSession.instance.employee;
     final uid = _auth.currentUser?.uid.trim() ?? '';
@@ -11327,9 +11328,35 @@ class TacoPosRepository {
       deviceUid: uid,
       employeeId: employee.id,
     );
+    final legacy =
+        legacySubmission != null && legacySubmission.captureSessionId.isEmpty
+        ? legacySubmission
+        : null;
+    if (legacy != null &&
+        (legacy.restaurantId != resolvedRestaurantId ||
+            legacy.branchId != resolvedBranchId ||
+            legacy.orderId != cleanOrderId ||
+            legacy.id.trim().isEmpty ||
+            legacy.payloadHash.trim().isEmpty)) {
+      throw StateError('El envio heredado no coincide con la orden actual.');
+    }
     final runtimeKey =
         '$resolvedRestaurantId::$resolvedBranchId::$cleanOrderId::$uid::$captureSessionId';
     if (_confirmedCaptureSessionsInProcess.contains(runtimeKey)) {
+      if (legacy != null) {
+        final confirmedMetadata = await store.getCaptureSessionMetadata(
+          restaurantId: resolvedRestaurantId,
+          branchId: resolvedBranchId,
+          orderId: cleanOrderId,
+          deviceUid: uid,
+        );
+        if (confirmedMetadata?['legacySubmissionId'] != legacy.id ||
+            confirmedMetadata?['legacyPayloadHash'] != legacy.payloadHash) {
+          throw StateError(
+            'La captura ya esta vinculada a otra generacion; conserva el envio heredado para recuperacion.',
+          );
+        }
+      }
       return captureSessionId;
     }
     final localMetadata = await store.getCaptureSessionMetadata(
@@ -11341,6 +11368,13 @@ class TacoPosRepository {
     if (localMetadata?['captureSessionId'] == captureSessionId &&
         localMetadata?['employeeId'] == employee.id &&
         localMetadata?['state'] == 'confirmed') {
+      if (legacy != null &&
+          (localMetadata?['legacySubmissionId'] != legacy.id ||
+              localMetadata?['legacyPayloadHash'] != legacy.payloadHash)) {
+        throw StateError(
+          'La captura ya esta vinculada a otra generacion; conserva el envio heredado para recuperacion.',
+        );
+      }
       // The server confirmation was persisted before any local edit. Reuse
       // that durable authorization after process restart, including offline;
       // the first mutation still needs its own remote dirty marker below.
@@ -11352,6 +11386,10 @@ class TacoPosRepository {
       'branchId': resolvedBranchId,
       'orderId': cleanOrderId,
       'captureSessionId': captureSessionId,
+      if (legacy != null) ...{
+        'legacySubmissionId': legacy.id,
+        'legacyPayloadHash': legacy.payloadHash,
+      },
     });
     if (response['captureSessionId'] != captureSessionId ||
         response['state'] != 'pending') {
@@ -11363,6 +11401,8 @@ class TacoPosRepository {
       orderId: cleanOrderId,
       deviceUid: uid,
       captureSessionId: captureSessionId,
+      legacySubmissionId: legacy?.id,
+      legacyPayloadHash: legacy?.payloadHash,
     );
     _confirmedCaptureSessionsInProcess.add(runtimeKey);
     return captureSessionId;
@@ -11740,6 +11780,7 @@ class TacoPosRepository {
         orderId: orderId.trim(),
         restaurantId: resolvedRestaurantId,
         branchId: resolvedBranchId,
+        legacySubmission: submission,
       );
       submission = submission == null
           ? await store.freeze(

@@ -177,6 +177,8 @@ void main() {
         orderId: 'order-a',
         deviceUid: 'device-a',
         captureSessionId: captureSessionId,
+        legacySubmissionId: 'legacy-submission-a',
+        legacyPayloadHash: List.filled(64, 'a').join(),
       );
       await store.markCaptureSessionHasLocalChanges(
         restaurantId: 'restaurant-a',
@@ -201,6 +203,26 @@ void main() {
         captureSessionId,
       );
       expect(recovery.single.captureSessionMetadata?['state'], 'confirmed');
+      expect(
+        recovery.single.captureSessionMetadata?['legacySubmissionId'],
+        'legacy-submission-a',
+      );
+      expect(
+        recovery.single.captureSessionMetadata?['legacyPayloadHash'],
+        List.filled(64, 'a').join(),
+      );
+      await expectLater(
+        store.markCaptureSessionConfirmed(
+          restaurantId: 'restaurant-a',
+          branchId: 'branch-a',
+          orderId: 'order-a',
+          deviceUid: 'device-a',
+          captureSessionId: captureSessionId,
+          legacySubmissionId: 'different-submission',
+          legacyPayloadHash: List.filled(64, 'b').join(),
+        ),
+        throwsStateError,
+      );
       expect(
         recovery.single.captureSessionMetadata?['hasLocalChanges'],
         isTrue,

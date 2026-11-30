@@ -78,6 +78,8 @@ class LocalOrderCaptureStore {
     required String orderId,
     required String deviceUid,
     required String captureSessionId,
+    String? legacySubmissionId,
+    String? legacyPayloadHash,
   }) => _database.transaction((transaction) async {
     final record = _captureSessionStore.record(
       _captureSessionKey(
@@ -91,7 +93,23 @@ class LocalOrderCaptureStore {
     if (existing == null || existing['captureSessionId'] != captureSessionId) {
       throw StateError('La captura local cambio durante su confirmacion.');
     }
-    await record.put(transaction, {...existing, 'state': 'confirmed'});
+    if (legacySubmissionId != null &&
+        (existing['legacySubmissionId'] != null &&
+                existing['legacySubmissionId'] != legacySubmissionId ||
+            existing['legacyPayloadHash'] != null &&
+                existing['legacyPayloadHash'] != legacyPayloadHash)) {
+      throw StateError(
+        'La captura local esta vinculada a otro envio heredado.',
+      );
+    }
+    await record.put(transaction, {
+      ...existing,
+      'state': 'confirmed',
+      if (legacySubmissionId != null) ...{
+        'legacySubmissionId': legacySubmissionId,
+        'legacyPayloadHash': legacyPayloadHash,
+      },
+    });
   });
 
   Future<bool> hasCaptureSessionLocalChanges({

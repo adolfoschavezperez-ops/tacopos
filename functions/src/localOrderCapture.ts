@@ -24,17 +24,27 @@ export async function beginLocalOrderCaptureCore(
   const branchId = safeString(raw.branchId);
   const orderId = safeString(raw.orderId);
   const captureSessionId = safeString(raw.captureSessionId);
+  const legacySubmissionId = safeString(raw.legacySubmissionId);
+  const legacyPayloadHash = safeString(raw.legacyPayloadHash);
   if (![restaurantId, branchId, orderId, captureSessionId].every(isSafeId)) {
     throw new HttpsError("invalid-argument", "La captura no tiene un identificador valido.");
+  }
+  if ((legacySubmissionId || legacyPayloadHash) &&
+      (!isSafeId(legacySubmissionId) || !/^[a-f0-9]{64}$/.test(legacyPayloadHash))) {
+    throw new HttpsError("invalid-argument", "La recuperacion heredada no tiene una clave valida.");
   }
 
   const restaurantRef = db.collection("restaurants").doc(restaurantId);
   const orderRef = restaurantRef.collection("orders").doc(orderId);
   const sessionRef = orderRef.collection("captureSessions").doc(captureSessionId);
   const deviceRef = restaurantRef.collection("devices").doc(uid);
+  const legacyMarkerRef = legacySubmissionId
+    ? restaurantRef.collection("activityLog").doc(`capture_submission_${legacySubmissionId}`)
+    : null;
   return db.runTransaction(async (tx) => {
-    const [deviceDoc, orderDoc, sessionDoc] = await Promise.all([
+    const [deviceDoc, orderDoc, sessionDoc, legacyMarkerDoc] = await Promise.all([
       tx.get(deviceRef), tx.get(orderRef), tx.get(sessionRef),
+      ...(legacyMarkerRef ? [tx.get(legacyMarkerRef)] : [Promise.resolve(null)]),
     ]);
     if (!deviceDoc.exists) throw new HttpsError("permission-denied", "El dispositivo no esta registrado.");
     const device = deviceDoc.data() ?? {};
@@ -68,12 +78,31 @@ export async function beginLocalOrderCaptureCore(
       if (session.state !== "pending") {
         throw new HttpsError("failed-precondition", "Esta generacion de captura ya fue resuelta.");
       }
+      if (legacySubmissionId &&
+          (session.legacySubmissionId !== legacySubmissionId ||
+           session.legacyPayloadHash !== legacyPayloadHash)) {
+        throw new HttpsError("failed-precondition", "La captura ya esta vinculada a otra generacion o envio.");
+      }
       if (readPendingCaptureCount(order) < 1) {
         throw new HttpsError("data-loss", "La captura figura pendiente pero el contador autoritativo esta vacio.");
       }
       return {captureSessionId, state: "pending", generation: Number(session.generation ?? 0), alreadyRegistered: true};
     }
     const pendingCaptureCount = readPendingCaptureCount(order);
+    let legacyMarkerPreexisting = false;
+    if (legacySubmissionId && legacyMarkerDoc?.exists) {
+      const legacyMarker = legacyMarkerDoc.data() ?? {};
+      if (legacyMarker.state !== "committed" ||
+          legacyMarker.createdBy !== uid ||
+          legacyMarker.restaurantId !== restaurantId ||
+          legacyMarker.branchId !== branchId ||
+          legacyMarker.orderId !== orderId ||
+          legacyMarker.payloadHash !== legacyPayloadHash ||
+          safeString(legacyMarker.captureSessionId)) {
+        throw new HttpsError("failed-precondition", "El marcador heredado no corresponde a este borrador y dispositivo.");
+      }
+      legacyMarkerPreexisting = true;
+    }
     const generation = nonNegativeInteger(order.captureRevision) + 1;
     const now = FieldValue.serverTimestamp();
     tx.create(sessionRef, {
@@ -90,6 +119,14 @@ export async function beginLocalOrderCaptureCore(
       employeeId,
       employeeName: safeString(employee.name) || employeeId,
       hasLocalChanges: false,
+      ...(legacySubmissionId ? {
+        legacySubmissionId,
+        legacyPayloadHash,
+        legacyMarkerPreexisting,
+        legacyMarkerCreatedAt: legacyMarkerPreexisting
+          ? legacyMarkerDoc?.data()?.createdAt ?? null
+          : null,
+      } : {}),
       startedAt: now,
       createdAt: now,
       updatedAt: now,
@@ -430,6 +467,21 @@ export async function submitLocalOrderCaptureCore(
             (captureSessionId && session.employeeId !== lines[0]?.employeeId)) {
           throw new HttpsError("permission-denied", "La captura pertenece a otro dispositivo.");
         }
+        const markerSessionId = safeString(markerData.captureSessionId);
+        if (markerSessionId !== captureSessionId) {
+          const markerCreatedAt = markerData.createdAt;
+          const sessionStartedAt = session.startedAt;
+          const isBoundLegacyRecovery = !markerSessionId &&
+            session.legacyMarkerPreexisting === true &&
+            session.legacySubmissionId === submissionId &&
+            session.legacyPayloadHash === payloadHash &&
+            markerCreatedAt instanceof Timestamp &&
+            sessionStartedAt instanceof Timestamp &&
+            markerCreatedAt.toMillis() <= sessionStartedAt.toMillis();
+          if (!isBoundLegacyRecovery) {
+            throw new HttpsError("failed-precondition", "El envio confirmado pertenece a otra generacion de captura.");
+          }
+        }
         if (session.state === "pending") {
           const pendingCaptureCount = readPendingCaptureCount(order);
           if (pendingCaptureCount < 1) {
@@ -508,6 +560,11 @@ export async function submitLocalOrderCaptureCore(
           session.employeeId !== employeeId || session.branchId !== branchId ||
           session.orderId !== orderId) {
         throw new HttpsError("permission-denied", "La captura ya fue resuelta o pertenece a otro dispositivo.");
+      }
+      if (session.legacySubmissionId &&
+          (session.legacySubmissionId !== submissionId ||
+           session.legacyPayloadHash !== payloadHash)) {
+        throw new HttpsError("failed-precondition", "El envio no coincide con el borrador heredado vinculado a esta captura.");
       }
       if (session.hasLocalChanges !== true) {
         throw new HttpsError("failed-precondition", "La captura local debe marcarse antes de enviar sus productos.");

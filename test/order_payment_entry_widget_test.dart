@@ -784,6 +784,7 @@ class _CheckoutRepository implements TacoPosRepository {
     required String orderId,
     String? restaurantId,
     String? branchId,
+    LocalOrderCaptureSubmission? legacySubmission,
   }) async {
     sessionBeginCalls++;
     if (failNextSessionBegin) {
