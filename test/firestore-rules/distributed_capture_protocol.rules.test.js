@@ -2,7 +2,7 @@ const fs = require('fs');
 const { strict: assert } = require('assert');
 require('./safeTestEnvironment');
 const { initializeTestEnvironment, assertFails, assertSucceeds } = require('@firebase/rules-unit-testing');
-const { collection, doc, getDoc, getDocs, query, runTransaction, setDoc, updateDoc, where } = require('firebase/firestore');
+const { collection, doc, getDoc, getDocs, increment, query, runTransaction, setDoc, updateDoc, where } = require('firebase/firestore');
 
 const R = 'tacopos';
 const B = 'aviacion';
@@ -59,6 +59,16 @@ describe('distributed capture coordination rules', () => {
         restaurantId: R, branchId: B, status: 'active', amount: 20,
       });
       transaction.update(orderDoc.ref, { captureCoordinatorRevision: 1 });
+    }));
+    // A +32 checkout advances captureRevision only. The shared pending count
+    // must still fence it while a +33 distributed capture is unresolved.
+    await assertFails(runTransaction(database, async (transaction) => {
+      const orderDoc = await transaction.get(ref(database, 'orders/order-1'));
+      transaction.set(ref(database, 'orders/order-1/payments/legacy-payment'), {
+        restaurantId: R, branchId: B, orderId: 'order-1',
+        status: 'active', method: 'cash', baseAmount: 20,
+      });
+      transaction.update(orderDoc.ref, { captureRevision: increment(1) });
     }));
     await assertFails(updateDoc(ref(database, 'orders/order-1'), {
       status: 'paid', paymentStatus: 'paid', pendingCaptureCount: 1,

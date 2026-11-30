@@ -338,6 +338,7 @@ describe('TacoPOS Firestore production guard rails', () => {
     const db = authedDb('checkout');
     const orderRefPath = doc(db, orderPath);
     const itemRef = doc(db, `${orderPath}/items/item-1`);
+    const paymentRef = doc(db, `${orderPath}/payments/payment-1`);
     const tableRef = doc(db, `restaurants/${RESTAURANT_ID}/tables/table-1`);
     await seed(orderPath, {
       restaurantId: RESTAURANT_ID, branchId: BRANCH_ID,
@@ -356,12 +357,123 @@ describe('TacoPOS Firestore production guard rails', () => {
       await tx.get(orderRefPath);
       await tx.get(itemRef);
       await tx.get(tableRef);
-      tx.update(itemRef, { paymentStatus: 'paid', paidAt: serverTimestamp() });
+      tx.set(paymentRef, {
+        restaurantId: RESTAURANT_ID, branchId: BRANCH_ID,
+        orderId: 'atomic-close', method: 'cash', status: 'active', baseAmount: 100,
+      });
+      tx.update(itemRef, {
+        paymentStatus: 'paid', paymentId: 'payment-1', paidAt: serverTimestamp(),
+      });
       tx.update(orderRefPath, {
         status: 'paid', paymentStatus: 'paid', paidTotal: 100,
         pendingTotal: 0, paidAt: serverTimestamp(),
+        captureCoordinatorRevision: increment(1),
       });
       tx.update(tableRef, { status: 'available', currentOrderId: null });
+    }));
+  });
+
+  it('rechaza crear articulos en el mismo batch que liquida la orden', async () => {
+    const orderPath = `restaurants/${RESTAURANT_ID}/orders/atomic-close-and-append`;
+    const db = authedDb('stale-capture-client');
+    const orderRef = doc(db, orderPath);
+    await seed(orderPath, {
+      restaurantId: RESTAURANT_ID, branchId: BRANCH_ID,
+      status: 'ready', paymentStatus: 'pending', total: 100,
+      paidTotal: 0, pendingTotal: 100, pendingCaptureCount: 0,
+      captureCoordinatorRevision: 0,
+    });
+    await assertFails(runTransaction(db, async (tx) => {
+      await tx.get(orderRef);
+      tx.set(doc(db, `${orderPath}/items/late-item`), {
+        restaurantId: RESTAURANT_ID, branchId: BRANCH_ID,
+        status: 'active', paymentStatus: 'pending', qty: 1, total: 25,
+      });
+      tx.update(orderRef, {
+        status: 'paid', paymentStatus: 'paid', paidTotal: 100,
+        pendingTotal: 0, paidAt: serverTimestamp(),
+        captureCoordinatorRevision: increment(1),
+      });
+    }));
+  });
+
+  it('rechaza crear un lote de cocina en el mismo batch que liquida la orden', async () => {
+    const orderPath = `restaurants/${RESTAURANT_ID}/orders/atomic-close-and-kitchen-batch`;
+    const db = authedDb('stale-kitchen-client');
+    const orderRef = doc(db, orderPath);
+    await seed(orderPath, {
+      restaurantId: RESTAURANT_ID, branchId: BRANCH_ID,
+      status: 'ready', paymentStatus: 'pending', total: 100,
+      paidTotal: 0, pendingTotal: 100, pendingCaptureCount: 0,
+      captureCoordinatorRevision: 0,
+    });
+    await assertFails(runTransaction(db, async (tx) => {
+      await tx.get(orderRef);
+      tx.set(doc(db, `${orderPath}/kitchenBatches/late-batch`), {
+        restaurantId: RESTAURANT_ID, branchId: BRANCH_ID,
+        status: 'sent', itemCount: 1,
+      });
+      tx.update(orderRef, {
+        status: 'paid', paymentStatus: 'paid', paidTotal: 100,
+        pendingTotal: 0, paidAt: serverTimestamp(),
+        captureCoordinatorRevision: increment(1),
+      });
+    }));
+  });
+
+  it('rechaza crear pagos sobre una orden ya terminal aunque el cliente avance la revision', async () => {
+    const orderPath = `restaurants/${RESTAURANT_ID}/orders/payment-after-close`;
+    const db = authedDb('stale-cashier-client');
+    const orderRef = doc(db, orderPath);
+    await seed(orderPath, {
+      restaurantId: RESTAURANT_ID, branchId: BRANCH_ID,
+      status: 'paid', paymentStatus: 'paid', total: 100,
+      paidTotal: 100, pendingTotal: 0, paidAt: new Date(),
+      captureCoordinatorRevision: 0,
+    });
+    await assertFails(runTransaction(db, async (tx) => {
+      await tx.get(orderRef);
+      tx.set(doc(db, `${orderPath}/payments/duplicate`), {
+        restaurantId: RESTAURANT_ID, branchId: BRANCH_ID,
+        orderId: 'payment-after-close', method: 'cash', status: 'active', baseAmount: 100,
+      });
+      tx.update(orderRef, { captureCoordinatorRevision: increment(1) });
+    }));
+  });
+
+  it('rechaza actualizaciones de cocina cuando la orden padre ya esta liquidada', async () => {
+    const orderPath = `restaurants/${RESTAURANT_ID}/orders/terminal-kitchen`;
+    await seed(orderPath, {
+      restaurantId: RESTAURANT_ID, branchId: BRANCH_ID,
+      status: 'paid', paymentStatus: 'paid', paidTotal: 25, pendingTotal: 0,
+    });
+    await seed(`${orderPath}/kitchenBatches/batch-1`, {
+      restaurantId: RESTAURANT_ID, branchId: BRANCH_ID, status: 'sent', itemCount: 1,
+    });
+    await assertFails(updateDoc(doc(authedDb('kitchen-client'), `${orderPath}/kitchenBatches/batch-1`), {
+      status: 'cooking',
+    }));
+  });
+
+  it('un usuario no autorizado no puede cancelar articulos al mismo tiempo que cancela su orden', async () => {
+    const orderPath = `restaurants/${RESTAURANT_ID}/orders/unauthorized-atomic-cancel`;
+    const db = authedDb('ordinary-waiter');
+    const orderRef = doc(db, orderPath);
+    const itemRef = doc(db, `${orderPath}/items/item-1`);
+    await seed(orderPath, {
+      restaurantId: RESTAURANT_ID, branchId: BRANCH_ID,
+      status: 'open', paymentStatus: 'pending', total: 25,
+      pendingTotal: 25, pendingCaptureCount: 0, captureCoordinatorRevision: 0,
+    });
+    await seed(`${orderPath}/items/item-1`, {
+      restaurantId: RESTAURANT_ID, branchId: BRANCH_ID,
+      status: 'active', paymentStatus: 'pending', qty: 1, total: 25,
+    });
+    await assertFails(runTransaction(db, async (tx) => {
+      await tx.get(orderRef);
+      await tx.get(itemRef);
+      tx.update(itemRef, { status: 'cancelled', paymentStatus: 'cancelled' });
+      tx.update(orderRef, { status: 'cancelled', paymentStatus: 'cancelled' });
     }));
   });
 
@@ -399,6 +511,29 @@ describe('TacoPOS Firestore production guard rails', () => {
       tx.update(orderRef, {
         paymentStatus: 'partial', paidTotal: 100, pendingTotal: 350,
         captureCoordinatorRevision: increment(1),
+      });
+    }));
+  });
+
+  it('mantiene pagos legacy de +32 que avanzan captureRevision y no coordinatorRevision', async () => {
+    const orderPath = `restaurants/${RESTAURANT_ID}/orders/legacy-plus32-payment`;
+    await seed(orderPath, {
+      restaurantId: RESTAURANT_ID, branchId: BRANCH_ID,
+      status: 'ready', paymentStatus: 'pending', total: 100,
+      paidTotal: 0, pendingTotal: 100, captureRevision: 4,
+    });
+    const db = authedDb('plus32-cashier');
+    const orderRef = doc(db, orderPath);
+    await assertSucceeds(runTransaction(db, async (tx) => {
+      await tx.get(orderRef);
+      tx.set(doc(db, `${orderPath}/payments/payment-1`), {
+        restaurantId: RESTAURANT_ID, branchId: BRANCH_ID,
+        orderId: 'legacy-plus32-payment', method: 'cash', status: 'active',
+        baseAmount: 100,
+      });
+      tx.update(orderRef, {
+        paymentStatus: 'paid', paidTotal: 100, pendingTotal: 0,
+        captureRevision: increment(1),
       });
     }));
   });
