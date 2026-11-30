@@ -94,6 +94,56 @@ class LocalOrderCaptureStore {
     await record.put(transaction, {...existing, 'state': 'confirmed'});
   });
 
+  Future<bool> hasCaptureSessionLocalChanges({
+    required String restaurantId,
+    required String branchId,
+    required String orderId,
+    required String deviceUid,
+    required String captureSessionId,
+  }) async {
+    final existing = await _captureSessionStore
+        .record(
+          _captureSessionKey(
+            restaurantId: restaurantId,
+            branchId: branchId,
+            orderId: orderId,
+            deviceUid: deviceUid,
+          ),
+        )
+        .get(_database);
+    return existing?['captureSessionId'] == captureSessionId &&
+        existing?['hasLocalChanges'] == true;
+  }
+
+  Future<void> markCaptureSessionHasLocalChanges({
+    required String restaurantId,
+    required String branchId,
+    required String orderId,
+    required String deviceUid,
+    required String captureSessionId,
+  }) => _database.transaction((transaction) async {
+    final record = _captureSessionStore.record(
+      _captureSessionKey(
+        restaurantId: restaurantId,
+        branchId: branchId,
+        orderId: orderId,
+        deviceUid: deviceUid,
+      ),
+    );
+    final existing = await record.get(transaction);
+    if (existing == null ||
+        existing['captureSessionId'] != captureSessionId ||
+        existing['state'] != 'confirmed') {
+      throw StateError('La captura local no esta confirmada por el servidor.');
+    }
+    if (existing['hasLocalChanges'] == true) return;
+    await record.put(transaction, {
+      ...existing,
+      'hasLocalChanges': true,
+      'firstLocalMutationAtMicros': DateTime.now().microsecondsSinceEpoch,
+    });
+  });
+
   Future<bool> isCaptureSessionConfirmed({
     required String restaurantId,
     required String branchId,

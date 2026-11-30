@@ -161,58 +161,85 @@ void main() {
     },
   );
 
-  test('capture session id and recovery metadata survive process reopen', () async {
-    final captureSessionId = await store.getOrCreateCaptureSessionId(
-      restaurantId: 'restaurant-a',
-      branchId: 'branch-a',
-      orderId: 'order-a',
-      deviceUid: 'device-a',
-      employeeId: 'employee-a',
-    );
-    await store.markCaptureSessionConfirmed(
-      restaurantId: 'restaurant-a',
-      branchId: 'branch-a',
-      orderId: 'order-a',
-      deviceUid: 'device-a',
-      captureSessionId: captureSessionId,
-    );
-    await database.close();
-    database = await databaseFactoryIo.openDatabase(databasePath);
-    store = LocalOrderCaptureStore(database: database);
-
-    final recovery = await store.loadRecoveryEntries(
-      restaurantId: 'restaurant-a',
-      branchId: 'branch-a',
-    );
-    expect(recovery, hasLength(1));
-    expect(recovery.single.orderId, 'order-a');
-    expect(recovery.single.lines, isEmpty);
-    expect(
-      recovery.single.captureSessionMetadata?['captureSessionId'],
-      captureSessionId,
-    );
-    expect(recovery.single.captureSessionMetadata?['state'], 'confirmed');
-  });
-
-  test('cannot reassign a persisted capture generation to another employee', () async {
-    await store.getOrCreateCaptureSessionId(
-      restaurantId: 'restaurant-a',
-      branchId: 'branch-a',
-      orderId: 'order-a',
-      deviceUid: 'device-a',
-      employeeId: 'employee-a',
-    );
-    await expectLater(
-      store.getOrCreateCaptureSessionId(
+  test(
+    'capture session id and recovery metadata survive process reopen',
+    () async {
+      final captureSessionId = await store.getOrCreateCaptureSessionId(
         restaurantId: 'restaurant-a',
         branchId: 'branch-a',
         orderId: 'order-a',
         deviceUid: 'device-a',
-        employeeId: 'employee-b',
-      ),
-      throwsStateError,
-    );
-  });
+        employeeId: 'employee-a',
+      );
+      await store.markCaptureSessionConfirmed(
+        restaurantId: 'restaurant-a',
+        branchId: 'branch-a',
+        orderId: 'order-a',
+        deviceUid: 'device-a',
+        captureSessionId: captureSessionId,
+      );
+      await store.markCaptureSessionHasLocalChanges(
+        restaurantId: 'restaurant-a',
+        branchId: 'branch-a',
+        orderId: 'order-a',
+        deviceUid: 'device-a',
+        captureSessionId: captureSessionId,
+      );
+      await database.close();
+      database = await databaseFactoryIo.openDatabase(databasePath);
+      store = LocalOrderCaptureStore(database: database);
+
+      final recovery = await store.loadRecoveryEntries(
+        restaurantId: 'restaurant-a',
+        branchId: 'branch-a',
+      );
+      expect(recovery, hasLength(1));
+      expect(recovery.single.orderId, 'order-a');
+      expect(recovery.single.lines, isEmpty);
+      expect(
+        recovery.single.captureSessionMetadata?['captureSessionId'],
+        captureSessionId,
+      );
+      expect(recovery.single.captureSessionMetadata?['state'], 'confirmed');
+      expect(
+        recovery.single.captureSessionMetadata?['hasLocalChanges'],
+        isTrue,
+      );
+      expect(
+        await store.hasCaptureSessionLocalChanges(
+          restaurantId: 'restaurant-a',
+          branchId: 'branch-a',
+          orderId: 'order-a',
+          deviceUid: 'device-a',
+          captureSessionId: captureSessionId,
+        ),
+        isTrue,
+      );
+    },
+  );
+
+  test(
+    'cannot reassign a persisted capture generation to another employee',
+    () async {
+      await store.getOrCreateCaptureSessionId(
+        restaurantId: 'restaurant-a',
+        branchId: 'branch-a',
+        orderId: 'order-a',
+        deviceUid: 'device-a',
+        employeeId: 'employee-a',
+      );
+      await expectLater(
+        store.getOrCreateCaptureSessionId(
+          restaurantId: 'restaurant-a',
+          branchId: 'branch-a',
+          orderId: 'order-a',
+          deviceUid: 'device-a',
+          employeeId: 'employee-b',
+        ),
+        throwsStateError,
+      );
+    },
+  );
 
   test('personas and five flavors keep their independent quantities', () async {
     const quantities = [1, 2, 3, 5, 10];

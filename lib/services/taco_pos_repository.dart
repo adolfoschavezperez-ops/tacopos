@@ -11323,6 +11323,21 @@ class TacoPosRepository {
     if (_confirmedCaptureSessionsInProcess.contains(runtimeKey)) {
       return captureSessionId;
     }
+    final localMetadata = await store.getCaptureSessionMetadata(
+      restaurantId: resolvedRestaurantId,
+      branchId: resolvedBranchId,
+      orderId: cleanOrderId,
+      deviceUid: uid,
+    );
+    if (localMetadata?['captureSessionId'] == captureSessionId &&
+        localMetadata?['employeeId'] == employee.id &&
+        localMetadata?['state'] == 'confirmed') {
+      // The server confirmation was persisted before any local edit. Reuse
+      // that durable authorization after process restart, including offline;
+      // the first mutation still needs its own remote dirty marker below.
+      _confirmedCaptureSessionsInProcess.add(runtimeKey);
+      return captureSessionId;
+    }
     final response = await _localOrderCaptureSubmitter.begin({
       'restaurantId': resolvedRestaurantId,
       'branchId': resolvedBranchId,
@@ -11364,6 +11379,21 @@ class TacoPosRepository {
         'La sesion local no coincide con el envio pendiente; conserva el borrador para recuperarlo.',
       );
     }
+    final employee = AppSession.instance.employee;
+    final uid = _auth.currentUser?.uid.trim() ?? '';
+    if (employee == null || uid.isEmpty) {
+      throw StateError('Inicia sesion nuevamente para guardar la captura.');
+    }
+    final store = await _localOrderCaptureStore;
+    if (await store.hasCaptureSessionLocalChanges(
+      restaurantId: resolvedRestaurantId,
+      branchId: resolvedBranchId,
+      orderId: orderId.trim(),
+      deviceUid: uid,
+      captureSessionId: captureSessionId,
+    )) {
+      return;
+    }
     final response = await _localOrderCaptureSubmitter.markChanged({
       'restaurantId': resolvedRestaurantId,
       'branchId': resolvedBranchId,
@@ -11374,6 +11404,13 @@ class TacoPosRepository {
         response['state'] != 'pending') {
       throw StateError('El servidor no confirmo la proteccion del borrador.');
     }
+    await store.markCaptureSessionHasLocalChanges(
+      restaurantId: resolvedRestaurantId,
+      branchId: resolvedBranchId,
+      orderId: orderId.trim(),
+      deviceUid: uid,
+      captureSessionId: captureSessionId,
+    );
   }
 
   Future<bool> hasPendingLocalOrderCaptureSubmission({
