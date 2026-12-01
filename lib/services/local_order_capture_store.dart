@@ -162,6 +162,108 @@ class LocalOrderCaptureStore {
     });
   });
 
+  Future<void> markCaptureSessionRevoked({
+    required String restaurantId,
+    required String branchId,
+    required String orderId,
+    required String deviceUid,
+    required String captureSessionId,
+    required String reason,
+  }) => _database.transaction((transaction) async {
+    final record = _captureSessionStore.record(
+      _captureSessionKey(
+        restaurantId: restaurantId,
+        branchId: branchId,
+        orderId: orderId,
+        deviceUid: deviceUid,
+      ),
+    );
+    final existing = await record.get(transaction);
+    if (existing == null || existing['captureSessionId'] != captureSessionId) {
+      return;
+    }
+    // Keep the order lines and any frozen submission intact. Revocation only
+    // invalidates permission to continue using this generation.
+    await record.put(transaction, {
+      ...existing,
+      'state': 'revoked',
+      'revocationReason': reason,
+      'revokedAtMicros': DateTime.now().microsecondsSinceEpoch,
+    });
+  });
+
+  Future<String> prepareRevokedCaptureRecovery({
+    required String restaurantId,
+    required String branchId,
+    required String orderId,
+    required String deviceUid,
+    required String employeeId,
+    required String revokedCaptureSessionId,
+  }) => _database.transaction((transaction) async {
+    final record = _captureSessionStore.record(
+      _captureSessionKey(
+        restaurantId: restaurantId,
+        branchId: branchId,
+        orderId: orderId,
+        deviceUid: deviceUid,
+      ),
+    );
+    final existing = await record.get(transaction);
+    final recoveryAlreadyPrepared =
+        (existing?['state'] == 'starting' ||
+            existing?['state'] == 'confirmed') &&
+        (existing?['supersededCaptureSessionIds'] as List?)
+                ?.whereType<String>()
+                .contains(revokedCaptureSessionId) ==
+            true;
+    if (existing == null ||
+        (!recoveryAlreadyPrepared &&
+            (existing['captureSessionId'] != revokedCaptureSessionId ||
+                existing['state'] != 'revoked')) ||
+        existing['employeeId'] != employeeId) {
+      throw StateError('La captura ya no está lista para recuperación segura.');
+    }
+    if ((await _pendingForOrder(
+      transaction,
+      restaurantId: restaurantId,
+      branchId: branchId,
+      orderId: orderId,
+    )).isNotEmpty) {
+      throw StateError(
+        'Existe un envío cuyo resultado es incierto; resuélvelo antes de crear otra generación.',
+      );
+    }
+    final lines = await _findLines(
+      transaction,
+      restaurantId: restaurantId,
+      branchId: branchId,
+      orderId: orderId,
+    );
+    if (lines.isEmpty) {
+      throw StateError('No hay productos locales que recuperar.');
+    }
+    if (recoveryAlreadyPrepared) {
+      return existing['captureSessionId'] as String;
+    }
+    final nextId = const Uuid().v4();
+    final previousIds = <String>[
+      ...((existing['supersededCaptureSessionIds'] as List?)
+              ?.whereType<String>() ??
+          const <String>[]),
+      revokedCaptureSessionId,
+    ];
+    await record.put(transaction, {
+      ...existing,
+      'captureSessionId': nextId,
+      'state': 'starting',
+      'supersededCaptureSessionIds': previousIds,
+      'hasLocalChanges': false,
+      'recoveryStartedAtMicros': DateTime.now().microsecondsSinceEpoch,
+      'revocationReason': existing['revocationReason'],
+    });
+    return nextId;
+  });
+
   Future<bool> isCaptureSessionConfirmed({
     required String restaurantId,
     required String branchId,
@@ -286,7 +388,8 @@ class LocalOrderCaptureStore {
     final sessionsByOrder = <String, Map<String, dynamic>>{};
     for (final row in sessionRows) {
       if (row.value['state'] != 'starting' &&
-          row.value['state'] != 'confirmed') {
+          row.value['state'] != 'confirmed' &&
+          row.value['state'] != 'revoked') {
         continue;
       }
       final orderId = row.value['orderId'];
@@ -337,6 +440,7 @@ class LocalOrderCaptureStore {
   Future<List<LocalOrderCaptureLine>> addTap(
     LocalOrderCaptureLine newLine, {
     String? operationId,
+    String? captureSessionId,
   }) => _database.transaction((transaction) async {
     final cleanOperationId = operationId?.trim().isNotEmpty == true
         ? operationId!.trim()
@@ -367,6 +471,29 @@ class LocalOrderCaptureStore {
         branchId: newLine.branchId,
         orderId: newLine.orderId,
       );
+    }
+
+    if (captureSessionId != null) {
+      final session = await _captureSessionStore
+          .record(
+            _captureSessionKey(
+              restaurantId: newLine.restaurantId,
+              branchId: newLine.branchId,
+              orderId: newLine.orderId,
+              deviceUid: newLine.deviceUid,
+            ),
+          )
+          .get(transaction);
+      if (session?['captureSessionId'] != captureSessionId ||
+          session?['state'] != 'confirmed' ||
+          session?['hasLocalChanges'] != true) {
+        if (session?['state'] == 'revoked') {
+          throw LocalOrderCaptureAuthorizationRevoked(captureSessionId);
+        }
+        throw StateError(
+          'La autorización local no está confirmada para esta generación.',
+        );
+      }
     }
 
     final currentLines = await _findLines(
@@ -416,6 +543,7 @@ class LocalOrderCaptureStore {
     required String restaurantId,
     required String branchId,
     required String orderId,
+    String? captureSessionId,
   }) => _database.transaction((transaction) async {
     final previousOperation = await _operationStore
         .record(operationId)
@@ -449,6 +577,28 @@ class LocalOrderCaptureStore {
         line['branchId'] != branchId ||
         line['orderId'] != orderId) {
       throw StateError('La captura local ya no existe.');
+    }
+    if (captureSessionId != null) {
+      final session = await _captureSessionStore
+          .record(
+            _captureSessionKey(
+              restaurantId: restaurantId,
+              branchId: branchId,
+              orderId: orderId,
+              deviceUid: line['deviceUid'] as String? ?? '',
+            ),
+          )
+          .get(transaction);
+      if (session?['captureSessionId'] != captureSessionId ||
+          session?['state'] != 'confirmed' ||
+          session?['hasLocalChanges'] != true) {
+        if (session?['state'] == 'revoked') {
+          throw LocalOrderCaptureAuthorizationRevoked(captureSessionId);
+        }
+        throw StateError(
+          'La autorización local no está confirmada para esta generación.',
+        );
+      }
     }
     if ((await _pendingForOrder(
       transaction,
@@ -489,6 +639,7 @@ class LocalOrderCaptureStore {
     required String restaurantId,
     required String branchId,
     required String orderId,
+    String? captureSessionId,
   }) => _database.transaction((transaction) async {
     final line = await _lineStore.record(id).get(transaction);
     if (line == null ||
@@ -496,6 +647,28 @@ class LocalOrderCaptureStore {
         line['branchId'] != branchId ||
         line['orderId'] != orderId) {
       throw StateError('La captura local ya no existe.');
+    }
+    if (captureSessionId != null) {
+      final session = await _captureSessionStore
+          .record(
+            _captureSessionKey(
+              restaurantId: restaurantId,
+              branchId: branchId,
+              orderId: orderId,
+              deviceUid: line['deviceUid'] as String? ?? '',
+            ),
+          )
+          .get(transaction);
+      if (session?['captureSessionId'] != captureSessionId ||
+          session?['state'] != 'confirmed' ||
+          session?['hasLocalChanges'] != true) {
+        if (session?['state'] == 'revoked') {
+          throw LocalOrderCaptureAuthorizationRevoked(captureSessionId);
+        }
+        throw StateError(
+          'La autorización local no está confirmada para esta generación.',
+        );
+      }
     }
     if (await _pendingForOrder(
       transaction,

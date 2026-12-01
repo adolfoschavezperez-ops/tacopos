@@ -241,6 +241,186 @@ void main() {
   );
 
   test(
+    'revoked generation keeps all local lines and recovery uses a fresh id',
+    () async {
+      final oldSessionId = await store.getOrCreateCaptureSessionId(
+        restaurantId: 'restaurant-a',
+        branchId: 'branch-a',
+        orderId: 'order-a',
+        deviceUid: 'device-a',
+        employeeId: 'employee-a',
+      );
+      await store.markCaptureSessionConfirmed(
+        restaurantId: 'restaurant-a',
+        branchId: 'branch-a',
+        orderId: 'order-a',
+        deviceUid: 'device-a',
+        captureSessionId: oldSessionId,
+      );
+      await store.markCaptureSessionHasLocalChanges(
+        restaurantId: 'restaurant-a',
+        branchId: 'branch-a',
+        orderId: 'order-a',
+        deviceUid: 'device-a',
+        captureSessionId: oldSessionId,
+      );
+      await store.addTap(
+        line(id: 'revoked-local-line', qty: 4),
+        operationId: 'revoked-local-operation',
+      );
+      await store.markCaptureSessionRevoked(
+        restaurantId: 'restaurant-a',
+        branchId: 'branch-a',
+        orderId: 'order-a',
+        deviceUid: 'device-a',
+        captureSessionId: oldSessionId,
+        reason: 'server_resolved',
+      );
+      await expectLater(
+        store.addTap(
+          line(id: 'tap-after-revocation'),
+          operationId: 'tap-after-revocation-op',
+          captureSessionId: oldSessionId,
+        ),
+        throwsA(isA<LocalOrderCaptureAuthorizationRevoked>()),
+      );
+
+      final newSessionId = await store.prepareRevokedCaptureRecovery(
+        restaurantId: 'restaurant-a',
+        branchId: 'branch-a',
+        orderId: 'order-a',
+        deviceUid: 'device-a',
+        employeeId: 'employee-a',
+        revokedCaptureSessionId: oldSessionId,
+      );
+      final metadata = await store.getCaptureSessionMetadata(
+        restaurantId: 'restaurant-a',
+        branchId: 'branch-a',
+        orderId: 'order-a',
+        deviceUid: 'device-a',
+      );
+      final lines = await store.loadLines(
+        restaurantId: 'restaurant-a',
+        branchId: 'branch-a',
+        orderId: 'order-a',
+      );
+
+      expect(newSessionId, isNot(oldSessionId));
+      expect(metadata?['captureSessionId'], newSessionId);
+      expect(metadata?['state'], 'starting');
+      expect(metadata?['supersededCaptureSessionIds'], contains(oldSessionId));
+      expect(lines, hasLength(1));
+      expect(lines.single.id, 'revoked-local-line');
+      expect(lines.single.qty, 4);
+
+      await store.markCaptureSessionConfirmed(
+        restaurantId: 'restaurant-a',
+        branchId: 'branch-a',
+        orderId: 'order-a',
+        deviceUid: 'device-a',
+        captureSessionId: newSessionId,
+      );
+      await store.markCaptureSessionHasLocalChanges(
+        restaurantId: 'restaurant-a',
+        branchId: 'branch-a',
+        orderId: 'order-a',
+        deviceUid: 'device-a',
+        captureSessionId: newSessionId,
+      );
+      await store.addTap(
+        line(id: 'tap-after-new-generation'),
+        operationId: 'tap-after-new-generation-op',
+        captureSessionId: newSessionId,
+      );
+      expect(
+        (await store.loadLines(
+          restaurantId: 'restaurant-a',
+          branchId: 'branch-a',
+          orderId: 'order-a',
+        )).single.qty,
+        5,
+      );
+
+      final retrySessionId = await store.prepareRevokedCaptureRecovery(
+        restaurantId: 'restaurant-a',
+        branchId: 'branch-a',
+        orderId: 'order-a',
+        deviceUid: 'device-a',
+        employeeId: 'employee-a',
+        revokedCaptureSessionId: oldSessionId,
+      );
+      expect(retrySessionId, newSessionId);
+      expect(
+        (await store.loadLines(
+          restaurantId: 'restaurant-a',
+          branchId: 'branch-a',
+          orderId: 'order-a',
+        )).single.qty,
+        5,
+      );
+    },
+  );
+
+  test(
+    'revoked capture cannot rotate while a submission is uncertain',
+    () async {
+      final oldSessionId = await store.getOrCreateCaptureSessionId(
+        restaurantId: 'restaurant-a',
+        branchId: 'branch-a',
+        orderId: 'order-a',
+        deviceUid: 'device-a',
+        employeeId: 'employee-a',
+      );
+      await store.markCaptureSessionConfirmed(
+        restaurantId: 'restaurant-a',
+        branchId: 'branch-a',
+        orderId: 'order-a',
+        deviceUid: 'device-a',
+        captureSessionId: oldSessionId,
+      );
+      await store.addTap(
+        line(id: 'uncertain-line'),
+        operationId: 'uncertain-op',
+      );
+      await store.freeze(
+        restaurantId: 'restaurant-a',
+        branchId: 'branch-a',
+        orderId: 'order-a',
+        sendToKitchen: true,
+        captureSessionId: oldSessionId,
+      );
+      await store.markCaptureSessionRevoked(
+        restaurantId: 'restaurant-a',
+        branchId: 'branch-a',
+        orderId: 'order-a',
+        deviceUid: 'device-a',
+        captureSessionId: oldSessionId,
+        reason: 'server_resolved',
+      );
+
+      await expectLater(
+        store.prepareRevokedCaptureRecovery(
+          restaurantId: 'restaurant-a',
+          branchId: 'branch-a',
+          orderId: 'order-a',
+          deviceUid: 'device-a',
+          employeeId: 'employee-a',
+          revokedCaptureSessionId: oldSessionId,
+        ),
+        throwsStateError,
+      );
+      expect(
+        (await store.pendingSubmission(
+          restaurantId: 'restaurant-a',
+          branchId: 'branch-a',
+          orderId: 'order-a',
+        ))?.captureSessionId,
+        oldSessionId,
+      );
+    },
+  );
+
+  test(
     'cannot reassign a persisted capture generation to another employee',
     () async {
       await store.getOrCreateCaptureSessionId(
@@ -405,6 +585,7 @@ LocalOrderCaptureLine line({
   required String id,
   String productId = 'taco',
   int personNumber = 1,
+  int qty = 1,
   String orderId = 'order-a',
   String branchId = 'branch-a',
 }) => LocalOrderCaptureLine(
@@ -428,7 +609,7 @@ LocalOrderCaptureLine line({
   productName: 'Taco',
   categoryId: 'tacos',
   categoryName: 'Tacos',
-  qty: 1,
+  qty: qty,
   unitPrice: 12,
   notes: '',
   sendToKitchen: true,

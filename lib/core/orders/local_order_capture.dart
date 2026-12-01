@@ -1,9 +1,19 @@
 import 'dart:convert';
 
 import 'package:crypto/crypto.dart';
-
 import '../../models/order_item.dart';
 import '../../models/product_recipe_item.dart';
+
+class LocalOrderCaptureAuthorizationRevoked implements Exception {
+  const LocalOrderCaptureAuthorizationRevoked(this.captureSessionId);
+
+  final String captureSessionId;
+
+  @override
+  String toString() =>
+      'La autorización de captura fue resuelta en otro dispositivo. '
+      'El borrador local se conserva y requiere recuperación explícita.';
+}
 
 const localOrderCaptureSchemaVersion = 1;
 

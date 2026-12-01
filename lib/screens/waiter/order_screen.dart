@@ -56,7 +56,7 @@ class OrderScreen extends StatefulWidget {
   State<OrderScreen> createState() => _OrderScreenState();
 }
 
-class _OrderScreenState extends State<OrderScreen> {
+class _OrderScreenState extends State<OrderScreen> with WidgetsBindingObserver {
   late final _repository = widget.repository ?? TacoPosRepository();
   final _captureState = OrderCaptureState();
   final ValueNotifier<String?> _platformIdNotifier = ValueNotifier(null);
@@ -71,6 +71,8 @@ class _OrderScreenState extends State<OrderScreen> {
   late String _boundBranchId;
   StreamSubscription<List<OrderItem>>? _itemsSubscription;
   StreamSubscription<List<OrderItem>>? _localItemsSubscription;
+  StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>?
+  _captureSessionSubscription;
   List<OrderItem> _localDraftItems = const [];
   Future<void> _localCaptureTail = Future<void>.value();
   final List<_LocalCaptureMutation> _failedLocalMutations = [];
@@ -84,6 +86,12 @@ class _OrderScreenState extends State<OrderScreen> {
   bool _sendingToKitchen = false;
   bool _editingFrozen = false;
   bool _hasPendingLocalSubmission = false;
+  bool _captureAuthorizationReady = true;
+  bool _captureAuthorizationRevoked = false;
+  bool _captureAuthorizationCheckRunning = false;
+  String? _captureSessionId;
+  String? _lastSessionEmployeeId;
+  String? _lastSessionBranchId;
   bool _allowExitWithLocalCaptureState = false;
   bool _exitConfirmationOpen = false;
   String? _lastOrderDebugSignature;
@@ -93,6 +101,10 @@ class _OrderScreenState extends State<OrderScreen> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    AppSession.instance.addListener(_onAppSessionChanged);
+    _lastSessionEmployeeId = AppSession.instance.employee?.id;
+    _lastSessionBranchId = AppSession.instance.currentBranchId;
     _businessDateFuture = _resolveOrderBusinessDate();
     _stockOutsStream = _repository.watchActiveProductStockOuts(
       businessDateFuture: _businessDateFuture,
@@ -148,20 +160,48 @@ class _OrderScreenState extends State<OrderScreen> {
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      unawaited(_revalidateCurrentCaptureAuthorization());
+    }
+  }
+
+  void _onAppSessionChanged() {
+    final employeeId = AppSession.instance.employee?.id;
+    final branchId = AppSession.instance.currentBranchId;
+    if (employeeId == _lastSessionEmployeeId &&
+        branchId == _lastSessionBranchId) {
+      return;
+    }
+    _lastSessionEmployeeId = employeeId;
+    _lastSessionBranchId = branchId;
+    unawaited(_revalidateCurrentCaptureAuthorization());
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    AppSession.instance.removeListener(_onAppSessionChanged);
     _itemsSubscription?.cancel();
     _localItemsSubscription?.cancel();
+    _captureSessionSubscription?.cancel();
     _captureState.clear();
     _platformIdNotifier.dispose();
     super.dispose();
   }
 
   void _bindOrderStreams(String orderId) {
+    _captureSessionSubscription?.cancel();
+    _captureSessionSubscription = null;
     _boundOrderId = orderId.trim();
     _boundRestaurantId = AppSession.instance.currentRestaurantId;
     _boundBranchId = AppSession.instance.currentBranchId;
     _editingFrozen = false;
     _hasPendingLocalSubmission = false;
+    _captureAuthorizationReady = true;
+    _captureAuthorizationRevoked = false;
+    _captureAuthorizationCheckRunning = false;
+    _captureSessionId = null;
     debugPrint(
       '[TacoPOS][OrderScreen.bind] tableId=${widget.tableId ?? '-'} '
       'tableName=${widget.tableName} receivedOrderId=${widget.orderId} '
@@ -170,6 +210,262 @@ class _OrderScreenState extends State<OrderScreen> {
     _orderStream = _repository.watchOrder(_boundOrderId);
     _bindOrderItems(_boundOrderId, clearItems: true);
     unawaited(_restorePendingSubmissionLock(_boundOrderId));
+    unawaited(_restoreCaptureAuthorization(_boundOrderId));
+  }
+
+  Future<void> _restoreCaptureAuthorization(String orderId) async {
+    final restaurantId = _boundRestaurantId;
+    final branchId = _boundBranchId;
+    try {
+      final metadata = await _repository.getLocalOrderCaptureSessionMetadata(
+        orderId: orderId,
+        restaurantId: restaurantId,
+        branchId: branchId,
+      );
+      if (!mounted ||
+          orderId != _boundOrderId ||
+          restaurantId != _boundRestaurantId ||
+          branchId != _boundBranchId ||
+          metadata == null) {
+        return;
+      }
+      final sessionId = metadata['captureSessionId'];
+      if (sessionId is! String || sessionId.isEmpty) {
+        _setCaptureAuthorizationUnavailable(
+          'No se pudo identificar la autorización del borrador.',
+        );
+        return;
+      }
+      _captureSessionId = sessionId;
+      _watchCaptureAuthorization(orderId, sessionId);
+      if (metadata['state'] == 'revoked') {
+        await _setCaptureAuthorizationRevoked(sessionId);
+        return;
+      }
+      setState(() => _captureAuthorizationReady = false);
+      await _revalidateCurrentCaptureAuthorization();
+    } catch (error) {
+      if (!mounted || orderId != _boundOrderId) return;
+      _setCaptureAuthorizationUnavailable(
+        'No se verificó la captura. El borrador se conserva; vuelve a intentar antes de continuar. $error',
+      );
+    }
+  }
+
+  void _watchCaptureAuthorization(String orderId, String captureSessionId) {
+    _captureSessionSubscription?.cancel();
+    _captureSessionSubscription = _repository
+        .watchLocalOrderCaptureSession(
+          orderId: orderId,
+          restaurantId: _boundRestaurantId,
+          captureSessionId: captureSessionId,
+        )
+        .listen(
+          (snapshot) {
+            if (!mounted ||
+                orderId != _boundOrderId ||
+                captureSessionId != _captureSessionId) {
+              return;
+            }
+            if (snapshot.metadata.isFromCache ||
+                snapshot.metadata.hasPendingWrites) {
+              // A cached `pending` state cannot prove that the server has not
+              // resolved this generation while the tablet was offline. Stop
+              // accepting new local edits until a server snapshot confirms it
+              // again; existing draft lines remain untouched.
+              if (_captureAuthorizationReady) {
+                _setCaptureAuthorizationUnavailable(
+                  'La conexión no permite confirmar la autorización. '
+                  'El borrador se conserva y no se aceptarán más cambios '
+                  'hasta revalidar con el servidor.',
+                );
+              }
+              return;
+            }
+            final data = snapshot.data();
+            if (!snapshot.exists || data == null) {
+              _setCaptureAuthorizationUnavailable(
+                'El servidor no encontró la generación de captura. Se conservó el borrador para revisión.',
+              );
+              return;
+            }
+            final state = data['state'];
+            if (state == 'resolved') {
+              unawaited(_setCaptureAuthorizationRevoked(captureSessionId));
+            } else if (state == 'pending' &&
+                !_captureAuthorizationRevoked &&
+                !_hasPendingLocalSubmission) {
+              setState(() => _captureAuthorizationReady = true);
+            } else if (state != 'pending') {
+              _setCaptureAuthorizationUnavailable(
+                'La generación no está disponible para nuevas capturas. El borrador se conserva.',
+              );
+            }
+          },
+          onError: (Object error) {
+            if (!mounted || orderId != _boundOrderId) return;
+            _setCaptureAuthorizationUnavailable(
+              'No se pudo confirmar la autorización de captura. Conserva los productos y reintenta al recuperar conexión. $error',
+            );
+          },
+        );
+  }
+
+  Future<void> _revalidateCurrentCaptureAuthorization() async {
+    if (_captureAuthorizationCheckRunning ||
+        _captureSessionId == null ||
+        _captureAuthorizationRevoked) {
+      return;
+    }
+    final orderId = _boundOrderId;
+    final restaurantId = _boundRestaurantId;
+    final branchId = _boundBranchId;
+    final captureSessionId = _captureSessionId;
+    _captureAuthorizationCheckRunning = true;
+    if (mounted) setState(() => _captureAuthorizationReady = false);
+    try {
+      await _repository.ensureLocalOrderCaptureSession(
+        orderId: orderId,
+        restaurantId: restaurantId,
+        branchId: branchId,
+        forceServerValidation: true,
+      );
+      if (!mounted ||
+          orderId != _boundOrderId ||
+          restaurantId != _boundRestaurantId ||
+          branchId != _boundBranchId ||
+          captureSessionId != _captureSessionId) {
+        return;
+      }
+      setState(() => _captureAuthorizationReady = true);
+      if (captureSessionId != null) {
+        _watchCaptureAuthorization(orderId, captureSessionId);
+      }
+    } on LocalOrderCaptureAuthorizationRevoked catch (error) {
+      if (mounted &&
+          orderId == _boundOrderId &&
+          captureSessionId == error.captureSessionId) {
+        await _setCaptureAuthorizationRevoked(error.captureSessionId);
+      }
+    } catch (error) {
+      if (!mounted ||
+          orderId != _boundOrderId ||
+          restaurantId != _boundRestaurantId ||
+          branchId != _boundBranchId ||
+          captureSessionId != _captureSessionId) {
+        return;
+      }
+      _setCaptureAuthorizationUnavailable(
+        'No se pudo revalidar la captura. El borrador permanece guardado y las modificaciones están bloqueadas. $error',
+      );
+    } finally {
+      _captureAuthorizationCheckRunning = false;
+    }
+  }
+
+  void _setCaptureAuthorizationUnavailable(String message) {
+    if (!mounted) return;
+    setState(() => _captureAuthorizationReady = false);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text(message),
+            action: SnackBarAction(
+              label: 'Revalidar',
+              onPressed: () =>
+                  unawaited(_revalidateCurrentCaptureAuthorization()),
+            ),
+          ),
+        );
+    });
+  }
+
+  Future<void> _setCaptureAuthorizationRevoked(String captureSessionId) async {
+    if (!mounted) return;
+    _captureSessionId = captureSessionId;
+    _captureAuthorizationRevoked = true;
+    _captureAuthorizationReady = false;
+    await _repository.markLocalOrderCaptureSessionRevoked(
+      orderId: _boundOrderId,
+      restaurantId: _boundRestaurantId,
+      branchId: _boundBranchId,
+      captureSessionId: captureSessionId,
+      reason: 'remote_capture_session_resolved',
+    );
+    if (!mounted) return;
+    setState(() {});
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text(
+              'La autorización anterior fue resuelta. ${_localDraftItems.length} productos locales se conservaron; no agregues más hasta recuperarlos.',
+            ),
+            duration: const Duration(seconds: 30),
+            action: SnackBarAction(
+              label: 'Recuperar',
+              onPressed: () => unawaited(_confirmRevokedCaptureRecovery()),
+            ),
+          ),
+        );
+    });
+  }
+
+  Future<void> _confirmRevokedCaptureRecovery() async {
+    final oldSessionId = _captureSessionId;
+    if (oldSessionId == null || _hasPendingLocalSubmission) {
+      _showMessage(
+        'Hay un envío incierto. Verifica primero el mismo identificador de envío; no se creó otra generación.',
+      );
+      return;
+    }
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Recuperar borrador de captura'),
+        content: Text(
+          'El servidor resolvió la generación anterior mientras esta tablet estaba desconectada. Se conservaron ${_localDraftItems.length} productos locales. Confirma con la persona responsable que estos productos no fueron enviados previamente; podrían haberse entregado aunque no aparezcan en Cocina. Se creará una generación nueva, sin borrar ni duplicar el borrador.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Volver'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Confirmar recuperación'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    try {
+      final nextSessionId = await _repository.recoverRevokedLocalOrderCapture(
+        orderId: _boundOrderId,
+        restaurantId: _boundRestaurantId,
+        branchId: _boundBranchId,
+        revokedCaptureSessionId: oldSessionId,
+      );
+      if (!mounted) return;
+      _captureSessionId = nextSessionId;
+      _captureAuthorizationRevoked = false;
+      _captureAuthorizationReady = true;
+      _watchCaptureAuthorization(_boundOrderId, nextSessionId);
+      setState(() {});
+      _showMessage(
+        'Borrador recuperado. Revisa sus productos antes de enviarlo.',
+      );
+    } catch (error) {
+      if (!mounted) return;
+      _showMessage(
+        'No se recuperó el borrador; sus productos siguen guardados. $error',
+      );
+    }
   }
 
   Future<void> _restorePendingSubmissionLock(String orderId) async {
@@ -314,6 +610,14 @@ class _OrderScreenState extends State<OrderScreen> {
   }
 
   Future<void> _sendToKitchen() async {
+    if (_captureAuthorizationRevoked || !_captureAuthorizationReady) {
+      _showMessage(
+        _captureAuthorizationRevoked
+            ? 'Recupera el borrador conservado antes de enviarlo.'
+            : 'Espera a que el servidor revalide la captura; el borrador se conserva.',
+      );
+      return;
+    }
     // Establish the edit barrier before the first asynchronous lookup. A
     // double tap or a new capture accepted while checking the local outbox
     // could otherwise start a second submission with a different snapshot.
@@ -422,6 +726,12 @@ class _OrderScreenState extends State<OrderScreen> {
   }
 
   Future<void> _openPayment() async {
+    if (_captureAuthorizationRevoked || !_captureAuthorizationReady) {
+      _showMessage(
+        'La autorización de captura debe verificarse antes de cobrar. El borrador se conserva.',
+      );
+      return;
+    }
     if (_busy) return;
     if (AppSession.instance.employee?.canCharge != true) {
       _showMessage('No tienes permiso para cobrar');
@@ -1118,7 +1428,11 @@ class _OrderScreenState extends State<OrderScreen> {
   }
 
   Future<void> _handleAddProduct(Product product, bool stockedOut) async {
-    if (_editingFrozen) return;
+    if (_editingFrozen ||
+        !_captureAuthorizationReady ||
+        _captureAuthorizationRevoked) {
+      return;
+    }
     try {
       if (stockedOut) {
         _showMessage('Producto agotado hasta cierre de cocina.');
@@ -1141,11 +1455,14 @@ class _OrderScreenState extends State<OrderScreen> {
         _LocalCaptureMutation(
           operationId: mutationId,
           apply: () async {
-            await _repository.ensureLocalOrderCaptureSession(
-              orderId: line.orderId,
-              restaurantId: line.restaurantId,
-              branchId: line.branchId,
-            );
+            final captureSessionId = await _repository
+                .ensureLocalOrderCaptureSession(
+                  orderId: line.orderId,
+                  restaurantId: line.restaurantId,
+                  branchId: line.branchId,
+                );
+            _captureSessionId = captureSessionId;
+            _watchCaptureAuthorization(line.orderId, captureSessionId);
             return _repository.captureProductLocally(
               line: line,
               operationId: mutationId,
@@ -1154,6 +1471,16 @@ class _OrderScreenState extends State<OrderScreen> {
         ),
       );
     } catch (error) {
+      if (error is LocalOrderCaptureAuthorizationRevoked) {
+        await _setCaptureAuthorizationRevoked(error.captureSessionId);
+        return;
+      }
+      if (_captureSessionId != null) {
+        _setCaptureAuthorizationUnavailable(
+          'No se pudo confirmar la autorización. El producto no se agregó y el borrador existente se conserva. $error',
+        );
+        return;
+      }
       if (mounted) {
         _showMessage(_editErrorText(error));
       }
@@ -1231,7 +1558,10 @@ class _OrderScreenState extends State<OrderScreen> {
               const SizedBox(width: 10),
             ],
             body: AbsorbPointer(
-              absorbing: _editingFrozen,
+              absorbing:
+                  _editingFrozen ||
+                  !_captureAuthorizationReady ||
+                  _captureAuthorizationRevoked,
               child: Stack(
                 children: [
                   _buildBody(orderSnapshot),

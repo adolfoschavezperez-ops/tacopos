@@ -11301,11 +11301,160 @@ class TacoPosRepository {
     )).isNotEmpty;
   }
 
+  String _localCaptureRuntimeKey({
+    required String restaurantId,
+    required String branchId,
+    required String orderId,
+    required String uid,
+    required String captureSessionId,
+  }) => '$restaurantId::$branchId::$orderId::$uid::$captureSessionId';
+
+  Future<Map<String, dynamic>?> getLocalOrderCaptureSessionMetadata({
+    required String orderId,
+    required String restaurantId,
+    required String branchId,
+  }) async {
+    final employee = AppSession.instance.employee;
+    final uid = _auth.currentUser?.uid.trim() ?? '';
+    if (employee == null || uid.isEmpty) return null;
+    return (await _localOrderCaptureStore).getCaptureSessionMetadata(
+      restaurantId: restaurantId,
+      branchId: branchId,
+      orderId: orderId.trim(),
+      deviceUid: uid,
+    );
+  }
+
+  Stream<DocumentSnapshot<Map<String, dynamic>>> watchLocalOrderCaptureSession({
+    required String orderId,
+    required String restaurantId,
+    required String captureSessionId,
+  }) => _db
+      .collection('restaurants')
+      .doc(restaurantId)
+      .collection('orders')
+      .doc(orderId.trim())
+      .collection('captureSessions')
+      .doc(captureSessionId)
+      .snapshots(includeMetadataChanges: true);
+
+  Future<void> markLocalOrderCaptureSessionRevoked({
+    required String orderId,
+    required String restaurantId,
+    required String branchId,
+    required String captureSessionId,
+    required String reason,
+  }) async {
+    final uid = _auth.currentUser?.uid.trim() ?? '';
+    if (uid.isEmpty) return;
+    _confirmedCaptureSessionsInProcess.remove(
+      _localCaptureRuntimeKey(
+        restaurantId: restaurantId,
+        branchId: branchId,
+        orderId: orderId.trim(),
+        uid: uid,
+        captureSessionId: captureSessionId,
+      ),
+    );
+    await (await _localOrderCaptureStore).markCaptureSessionRevoked(
+      restaurantId: restaurantId,
+      branchId: branchId,
+      orderId: orderId.trim(),
+      deviceUid: uid,
+      captureSessionId: captureSessionId,
+      reason: reason,
+    );
+  }
+
+  Future<String> recoverRevokedLocalOrderCapture({
+    required String orderId,
+    required String restaurantId,
+    required String branchId,
+    required String revokedCaptureSessionId,
+  }) async {
+    final employee = AppSession.instance.employee;
+    final uid = _auth.currentUser?.uid.trim() ?? '';
+    if (employee == null || uid.isEmpty || employee.canTakeOrders != true) {
+      throw StateError(
+        'Inicia sesión con un mesero autorizado para recuperar el borrador.',
+      );
+    }
+    final order = await getOrderOnce(orderId, source: Source.server);
+    if (order.restaurantId != restaurantId || order.branchId != branchId) {
+      throw StateError('La orden pertenece a otra sucursal.');
+    }
+    if (!isActiveOrderState(order)) {
+      throw StateError(
+        'La orden ya está pagada o cancelada; el borrador se conserva para revisión.',
+      );
+    }
+    final store = await _localOrderCaptureStore;
+    final captureSessionId = await store.prepareRevokedCaptureRecovery(
+      restaurantId: restaurantId,
+      branchId: branchId,
+      orderId: orderId.trim(),
+      deviceUid: uid,
+      employeeId: employee.id,
+      revokedCaptureSessionId: revokedCaptureSessionId,
+    );
+    final beginResponse = await _localOrderCaptureSubmitter.begin({
+      'restaurantId': restaurantId,
+      'branchId': branchId,
+      'orderId': orderId.trim(),
+      'captureSessionId': captureSessionId,
+    });
+    if (beginResponse['captureSessionId'] != captureSessionId ||
+        beginResponse['state'] != 'pending') {
+      throw StateError(
+        'El servidor no confirmó una nueva generación pendiente.',
+      );
+    }
+    await store.markCaptureSessionConfirmed(
+      restaurantId: restaurantId,
+      branchId: branchId,
+      orderId: orderId.trim(),
+      deviceUid: uid,
+      captureSessionId: captureSessionId,
+    );
+    // The preserved local lines are already a dirty draft. Register this once
+    // on the new generation before allowing edits or submission.
+    final changed = await _localOrderCaptureSubmitter.markChanged({
+      'restaurantId': restaurantId,
+      'branchId': branchId,
+      'orderId': orderId.trim(),
+      'captureSessionId': captureSessionId,
+    });
+    if (changed['captureSessionId'] != captureSessionId ||
+        changed['state'] != 'pending') {
+      throw StateError(
+        'No se pudo proteger el borrador en la nueva generación.',
+      );
+    }
+    await store.markCaptureSessionHasLocalChanges(
+      restaurantId: restaurantId,
+      branchId: branchId,
+      orderId: orderId.trim(),
+      deviceUid: uid,
+      captureSessionId: captureSessionId,
+    );
+    _confirmedCaptureSessionsInProcess.add(
+      _localCaptureRuntimeKey(
+        restaurantId: restaurantId,
+        branchId: branchId,
+        orderId: orderId.trim(),
+        uid: uid,
+        captureSessionId: captureSessionId,
+      ),
+    );
+    return captureSessionId;
+  }
+
   Future<String> ensureLocalOrderCaptureSession({
     required String orderId,
     String? restaurantId,
     String? branchId,
     LocalOrderCaptureSubmission? legacySubmission,
+    bool forceServerValidation = false,
   }) async {
     final employee = AppSession.instance.employee;
     final uid = _auth.currentUser?.uid.trim() ?? '';
@@ -11340,9 +11489,15 @@ class TacoPosRepository {
             legacy.payloadHash.trim().isEmpty)) {
       throw StateError('El envio heredado no coincide con la orden actual.');
     }
-    final runtimeKey =
-        '$resolvedRestaurantId::$resolvedBranchId::$cleanOrderId::$uid::$captureSessionId';
-    if (_confirmedCaptureSessionsInProcess.contains(runtimeKey)) {
+    final runtimeKey = _localCaptureRuntimeKey(
+      restaurantId: resolvedRestaurantId,
+      branchId: resolvedBranchId,
+      orderId: cleanOrderId,
+      uid: uid,
+      captureSessionId: captureSessionId,
+    );
+    if (!forceServerValidation &&
+        _confirmedCaptureSessionsInProcess.contains(runtimeKey)) {
       if (legacy != null) {
         final confirmedMetadata = await store.getCaptureSessionMetadata(
           restaurantId: resolvedRestaurantId,
@@ -11366,8 +11521,13 @@ class TacoPosRepository {
       deviceUid: uid,
     );
     if (localMetadata?['captureSessionId'] == captureSessionId &&
+        localMetadata?['state'] == 'revoked') {
+      throw LocalOrderCaptureAuthorizationRevoked(captureSessionId);
+    }
+    if (localMetadata?['captureSessionId'] == captureSessionId &&
         localMetadata?['employeeId'] == employee.id &&
-        localMetadata?['state'] == 'confirmed') {
+        localMetadata?['state'] == 'confirmed' &&
+        !forceServerValidation) {
       if (legacy != null &&
           (localMetadata?['legacySubmissionId'] != legacy.id ||
               localMetadata?['legacyPayloadHash'] != legacy.payloadHash)) {
@@ -11375,22 +11535,57 @@ class TacoPosRepository {
           'La captura ya esta vinculada a otra generacion; conserva el envio heredado para recuperacion.',
         );
       }
-      // The server confirmation was persisted before any local edit. Reuse
-      // that durable authorization after process restart, including offline;
-      // the first mutation still needs its own remote dirty marker below.
-      _confirmedCaptureSessionsInProcess.add(runtimeKey);
-      return captureSessionId;
+      // A persisted confirmation is recovery metadata, not an indefinite
+      // authorization. A new process must verify the generation with the
+      // server before accepting another local mutation.
     }
-    final response = await _localOrderCaptureSubmitter.begin({
-      'restaurantId': resolvedRestaurantId,
-      'branchId': resolvedBranchId,
-      'orderId': cleanOrderId,
-      'captureSessionId': captureSessionId,
-      if (legacy != null) ...{
-        'legacySubmissionId': legacy.id,
-        'legacyPayloadHash': legacy.payloadHash,
-      },
-    });
+    late Map<String, dynamic> response;
+    try {
+      response = await _localOrderCaptureSubmitter.begin({
+        'restaurantId': resolvedRestaurantId,
+        'branchId': resolvedBranchId,
+        'orderId': cleanOrderId,
+        'captureSessionId': captureSessionId,
+        if (legacy != null) ...{
+          'legacySubmissionId': legacy.id,
+          'legacyPayloadHash': legacy.payloadHash,
+        },
+      });
+    } catch (error) {
+      // Callable failures are ambiguous. Only mark the local generation
+      // revoked when an authoritative server read confirms that it is no
+      // longer pending; transient/offline failures keep every local line.
+      try {
+        final remoteSession = await _db
+            .collection('restaurants')
+            .doc(resolvedRestaurantId)
+            .collection('orders')
+            .doc(cleanOrderId)
+            .collection('captureSessions')
+            .doc(captureSessionId)
+            .get(const GetOptions(source: Source.server));
+        if (remoteSession.exists &&
+            remoteSession.data()?['state'] != 'pending') {
+          await store.markCaptureSessionRevoked(
+            restaurantId: resolvedRestaurantId,
+            branchId: resolvedBranchId,
+            orderId: cleanOrderId,
+            deviceUid: uid,
+            captureSessionId: captureSessionId,
+            reason:
+                'server_state_${remoteSession.data()?['state'] ?? 'unknown'}',
+          );
+          _confirmedCaptureSessionsInProcess.remove(runtimeKey);
+          throw LocalOrderCaptureAuthorizationRevoked(captureSessionId);
+        }
+      } on LocalOrderCaptureAuthorizationRevoked {
+        rethrow;
+      } catch (_) {
+        // Keep the original callable error when the authoritative read cannot
+        // complete. The caller must keep the draft and block further edits.
+      }
+      rethrow;
+    }
     if (response['captureSessionId'] != captureSessionId ||
         response['state'] != 'pending') {
       throw StateError('El servidor no confirmo la captura pendiente.');
@@ -11408,7 +11603,7 @@ class TacoPosRepository {
     return captureSessionId;
   }
 
-  Future<void> markLocalOrderCaptureChanged({
+  Future<String> markLocalOrderCaptureChanged({
     required String orderId,
     String? restaurantId,
     String? branchId,
@@ -11441,7 +11636,7 @@ class TacoPosRepository {
       deviceUid: uid,
       captureSessionId: captureSessionId,
     )) {
-      return;
+      return captureSessionId;
     }
     final response = await _localOrderCaptureSubmitter.markChanged({
       'restaurantId': resolvedRestaurantId,
@@ -11460,6 +11655,7 @@ class TacoPosRepository {
       deviceUid: uid,
       captureSessionId: captureSessionId,
     );
+    return captureSessionId;
   }
 
   Future<bool> hasPendingLocalOrderCaptureSubmission({
@@ -11692,7 +11888,7 @@ class TacoPosRepository {
     if (line.orderId.isEmpty || operationId.trim().isEmpty) {
       throw StateError('No se pudo identificar la captura local.');
     }
-    await markLocalOrderCaptureChanged(
+    final captureSessionId = await markLocalOrderCaptureChanged(
       orderId: line.orderId,
       restaurantId: line.restaurantId,
       branchId: line.branchId,
@@ -11700,6 +11896,7 @@ class TacoPosRepository {
     final lines = await (await _localOrderCaptureStore).addTap(
       line,
       operationId: operationId,
+      captureSessionId: captureSessionId,
     );
     persistenceTimer.stop();
     developer.log(
@@ -11716,7 +11913,7 @@ class TacoPosRepository {
     required String restaurantId,
     required String branchId,
   }) async {
-    await markLocalOrderCaptureChanged(
+    final captureSessionId = await markLocalOrderCaptureChanged(
       orderId: orderId,
       restaurantId: restaurantId,
       branchId: branchId,
@@ -11728,6 +11925,7 @@ class TacoPosRepository {
       restaurantId: restaurantId,
       branchId: branchId,
       orderId: orderId.trim(),
+      captureSessionId: captureSessionId,
     );
     return lines.map((entry) => entry.toOrderItem()).toList(growable: false);
   }
@@ -11740,13 +11938,16 @@ class TacoPosRepository {
     if (AppSession.instance.employee == null) {
       throw StateError('Inicia sesion nuevamente.');
     }
-    await markLocalOrderCaptureChanged(orderId: orderId);
+    final captureSessionId = await markLocalOrderCaptureChanged(
+      orderId: orderId,
+    );
     await (await _localOrderCaptureStore).setQty(
       id: itemId,
       qty: qty,
       restaurantId: AppSession.instance.currentRestaurantId,
       branchId: AppSession.instance.currentBranchId,
       orderId: orderId.trim(),
+      captureSessionId: captureSessionId,
     );
   }
 
@@ -11795,59 +11996,98 @@ class TacoPosRepository {
               captureSessionId: captureSessionId,
             );
     }
-    await markLocalOrderCaptureChanged(
-      orderId: orderId.trim(),
-      restaurantId: resolvedRestaurantId,
-      branchId: resolvedBranchId,
-      expectedCaptureSessionId: submission.captureSessionId,
-    );
+    Map<String, dynamic>? response;
+    if (submission.captureSessionId.isNotEmpty) {
+      final metadata = await store.getCaptureSessionMetadata(
+        restaurantId: resolvedRestaurantId,
+        branchId: resolvedBranchId,
+        orderId: orderId.trim(),
+        deviceUid: submission.lines.first.deviceUid,
+      );
+      if (metadata?['captureSessionId'] == submission.captureSessionId &&
+          metadata?['state'] == 'revoked') {
+        // An uncertain immutable outbox must be resolved before its revoked
+        // capture generation can block the resolver. Never replace its ID or
+        // payload until the server gives an authoritative terminal result.
+        final resolution = await _localOrderCaptureSubmitter.resolve(
+          submission,
+        );
+        if (resolution['state'] == 'committed' && resolution['result'] is Map) {
+          response = Map<String, dynamic>.from(resolution['result'] as Map);
+        } else if (resolution['state'] == 'aborted') {
+          await store.releaseAuthoritativelyAborted(submission);
+          throw LocalOrderCaptureSafelyAborted(
+            StateError(
+              'El servidor confirmó que el envío anterior no se aplicó. '
+              'Recupera el borrador para crear una nueva generación.',
+            ),
+          );
+        } else {
+          throw StateError(
+            'El servidor todavía no confirmó el resultado del envío. '
+            'Se conservó el mismo identificador y el borrador.',
+          );
+        }
+      }
+    }
+    if (response == null) {
+      await markLocalOrderCaptureChanged(
+        orderId: orderId.trim(),
+        restaurantId: resolvedRestaurantId,
+        branchId: resolvedBranchId,
+        expectedCaptureSessionId: submission.captureSessionId,
+      );
+    }
     developer.log(
       '[TacoPOS][LocalCapture.callableStart] orderId=${orderId.trim()} submissionId=${submission.id} captureSessionId=${submission.captureSessionId} payloadLines=${submission.lines.length} sendToKitchen=$sendToKitchen',
     );
-    late Map<String, dynamic> response;
-    try {
-      response = await _localOrderCaptureSubmitter.submit(submission);
-    } catch (submitError, submitStack) {
-      developer.log(
-        '[TacoPOS][LocalCapture.callableFailed] orderId=${orderId.trim()} submissionId=${submission.id} error=$submitError',
-      );
-      // An error from the callable is not proof that its transaction did not
-      // commit. Resolve against a server-side tombstone on the same marker
-      // document before allowing the operator to edit or create a new ID.
-      late Map<String, dynamic> resolution;
+    if (response == null) {
       try {
-        resolution = await _localOrderCaptureSubmitter.resolve(submission);
-      } catch (_) {
+        response = await _localOrderCaptureSubmitter.submit(submission);
+      } catch (submitError, submitStack) {
         developer.log(
-          '[TacoPOS][LocalCapture.resolveFailed] orderId=${orderId.trim()} submissionId=${submission.id}',
+          '[TacoPOS][LocalCapture.callableFailed] orderId=${orderId.trim()} submissionId=${submission.id} error=$submitError',
         );
-        Error.throwWithStackTrace(submitError, submitStack);
-      }
-      developer.log(
-        '[TacoPOS][LocalCapture.resolution] orderId=${orderId.trim()} submissionId=${submission.id} state=${resolution['state']}',
-      );
-      if (resolution['state'] == 'committed' && resolution['result'] is Map) {
-        response = Map<String, dynamic>.from(resolution['result'] as Map);
-      } else if (resolution['state'] == 'aborted') {
-        await store.releaseAuthoritativelyAborted(submission);
-        throw LocalOrderCaptureSafelyAborted(submitError);
-      } else {
-        Error.throwWithStackTrace(submitError, submitStack);
+        // An error from the callable is not proof that its transaction did not
+        // commit. Resolve against a server-side tombstone on the same marker
+        // document before allowing the operator to edit or create a new ID.
+        late Map<String, dynamic> resolution;
+        try {
+          resolution = await _localOrderCaptureSubmitter.resolve(submission);
+        } catch (_) {
+          developer.log(
+            '[TacoPOS][LocalCapture.resolveFailed] orderId=${orderId.trim()} submissionId=${submission.id}',
+          );
+          Error.throwWithStackTrace(submitError, submitStack);
+        }
+        developer.log(
+          '[TacoPOS][LocalCapture.resolution] orderId=${orderId.trim()} submissionId=${submission.id} state=${resolution['state']}',
+        );
+        if (resolution['state'] == 'committed' && resolution['result'] is Map) {
+          response = Map<String, dynamic>.from(resolution['result'] as Map);
+        } else if (resolution['state'] == 'aborted') {
+          await store.releaseAuthoritativelyAborted(submission);
+          throw LocalOrderCaptureSafelyAborted(submitError);
+        } else {
+          Error.throwWithStackTrace(submitError, submitStack);
+        }
       }
     }
+    final confirmedResponse = response;
     developer.log(
-      '[TacoPOS][LocalCapture.serverConfirmed] orderId=${orderId.trim()} submissionId=${submission.id} acceptedLines=${response['acceptedLineCount']} acceptedQty=${response['acceptedQty']} serverElapsedMs=${response['serverElapsedMs']} transactionAttempts=${response['transactionAttempts']} collectionQueries=${response['collectionQueries']} readDocuments=${response['readDocuments']} writeOperations=${response['writeOperations']}',
+      '[TacoPOS][LocalCapture.serverConfirmed] orderId=${orderId.trim()} submissionId=${submission.id} acceptedLines=${confirmedResponse['acceptedLineCount']} acceptedQty=${confirmedResponse['acceptedQty']} serverElapsedMs=${confirmedResponse['serverElapsedMs']} transactionAttempts=${confirmedResponse['transactionAttempts']} collectionQueries=${confirmedResponse['collectionQueries']} readDocuments=${confirmedResponse['readDocuments']} writeOperations=${confirmedResponse['writeOperations']}',
     );
     final expectedQty = submission.lines.fold<int>(
       0,
       (quantity, line) => quantity + line.qty,
     );
-    if (response['submissionId'] != submission.id ||
+    if (confirmedResponse['submissionId'] != submission.id ||
         (submission.captureSessionId.isNotEmpty &&
-            response['captureSessionId'] != submission.captureSessionId) ||
-        response['payloadHash'] != submission.payloadHash ||
-        response['acceptedLineCount'] != submission.lines.length ||
-        response['acceptedQty'] != expectedQty) {
+            confirmedResponse['captureSessionId'] !=
+                submission.captureSessionId) ||
+        confirmedResponse['payloadHash'] != submission.payloadHash ||
+        confirmedResponse['acceptedLineCount'] != submission.lines.length ||
+        confirmedResponse['acceptedQty'] != expectedQty) {
       throw StateError('El servidor no confirmo las cantidades del envio.');
     }
     // Keep the immutable outbox if reconciliation fails. A retry uses the
@@ -11874,7 +12114,7 @@ class TacoPosRepository {
     developer.log(
       '[TacoPOS][LocalCapture.completed] orderId=${orderId.trim()} submissionId=${submission.id} reconciliationMs=${reconciliationTimer.elapsedMilliseconds} totalElapsedMs=${submitTimer.elapsedMilliseconds}',
     );
-    var sentCount = (response['sentCount'] as num?)?.toInt() ?? 0;
+    var sentCount = (confirmedResponse['sentCount'] as num?)?.toInt() ?? 0;
     // A frozen outbox keeps the intent of its first accepted submit action.
     // If the operator retries through Enviar a Cocina after an earlier
     // Cobrar-originated freeze, first confirm the original capture, then use

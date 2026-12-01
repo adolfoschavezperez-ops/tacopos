@@ -203,7 +203,10 @@ class _RecoveryEntryCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final lines = entry.visibleLines;
     final hasSession = entry.captureSessionMetadata != null;
-    final status = entry.submission == null
+    final captureState = entry.captureSessionMetadata?['state'];
+    final status = captureState == 'revoked'
+        ? 'Autorización resuelta; borrador local conservado'
+        : entry.submission == null
         ? 'Borrador local sin enviar'
         : 'Envío pendiente de confirmación';
     final date = entry.capturedAt;
@@ -250,6 +253,13 @@ class _RecoveryEntryCard extends StatelessWidget {
                 padding: const EdgeInsets.only(bottom: 4),
                 child: Text(
                   '${line.qty} × ${line.productName} · Persona ${line.personNumber}',
+                ),
+              ),
+            if (captureState == 'revoked')
+              const Padding(
+                padding: EdgeInsets.only(top: 8),
+                child: Text(
+                  'No agregues con la generación anterior. Abre la orden para validar el servidor y recuperar el borrador explícitamente; los productos locales se conservan.',
                 ),
               ),
             if (lines.isNotEmpty || entry.submission != null) ...[

@@ -785,6 +785,7 @@ class _CheckoutRepository implements TacoPosRepository {
     String? restaurantId,
     String? branchId,
     LocalOrderCaptureSubmission? legacySubmission,
+    bool forceServerValidation = false,
   }) async {
     sessionBeginCalls++;
     if (failNextSessionBegin) {
@@ -904,6 +905,20 @@ class _CheckoutRepository implements TacoPosRepository {
     if (events.isNotEmpty) expectSync(requireServer, isTrue);
     return Stream.value(order);
   }
+
+  @override
+  Future<Map<String, dynamic>?> getLocalOrderCaptureSessionMetadata({
+    required String orderId,
+    required String restaurantId,
+    required String branchId,
+  }) async => null;
+
+  @override
+  Stream<DocumentSnapshot<Map<String, dynamic>>> watchLocalOrderCaptureSession({
+    required String orderId,
+    required String restaurantId,
+    required String captureSessionId,
+  }) => const Stream.empty();
 
   @override
   Stream<List<OrderItem>> watchOrderItems(

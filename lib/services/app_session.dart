@@ -14,6 +14,7 @@ class AppSession extends ChangeNotifier {
   Employee? _baseEmployee;
   List<Branch> _accessibleBranches = const [];
   Branch _selectedBranch = Branch.defaultBranch;
+  bool _presenceManaged = true;
 
   Employee? get employee => _employee;
   bool get isLoggedIn => _employee != null;
@@ -29,6 +30,7 @@ class AppSession extends ChangeNotifier {
     Employee employee, {
     List<Branch> branches = const [],
     Branch? initialBranch,
+    @visibleForTesting bool startPresence = true,
   }) {
     _accessibleBranches = branches.isEmpty
         ? const [Branch.defaultBranch]
@@ -37,7 +39,10 @@ class AppSession extends ChangeNotifier {
         initialBranch ?? _resolveInitialBranch(employee, _accessibleBranches);
     _baseEmployee = employee;
     _employee = employee.withBranchPermissions(_selectedBranch.id);
-    LivePresenceService.instance.start(_employee!, _selectedBranch);
+    _presenceManaged = startPresence;
+    if (startPresence) {
+      LivePresenceService.instance.start(_employee!, _selectedBranch);
+    }
     notifyListeners();
   }
 
@@ -51,12 +56,13 @@ class AppSession extends ChangeNotifier {
     if (baseEmployee != null) {
       _employee = baseEmployee.withBranchPermissions(branch.id);
     }
-    LivePresenceService.instance.updateBranch(branch);
+    if (_presenceManaged) LivePresenceService.instance.updateBranch(branch);
     notifyListeners();
   }
 
   void signOut() {
-    LivePresenceService.instance.stop();
+    if (_presenceManaged) LivePresenceService.instance.stop();
+    _presenceManaged = true;
     _employee = null;
     _baseEmployee = null;
     _accessibleBranches = const [];
